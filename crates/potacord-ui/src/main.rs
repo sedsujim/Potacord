@@ -322,6 +322,8 @@ struct PotacordApp {
     force_quit: bool,
     unread_channels: HashMap<String, u32>,
     mention_channels: HashMap<String, u32>,
+    subscribed_guilds: HashSet<String>,
+    checked_call_dms: HashSet<String>,
 
     // Event buses
     gw_tx: mpsc::Sender<GatewayEvent>,
@@ -465,6 +467,8 @@ impl PotacordApp {
             force_quit: false,
             unread_channels: HashMap::new(),
             mention_channels: HashMap::new(),
+            subscribed_guilds: HashSet::new(),
+            checked_call_dms: HashSet::new(),
             gw_tx,
             gw_rx,
             gw: None,
@@ -784,6 +788,13 @@ impl PotacordApp {
         self.voice_stage_open = false;
         self.unread_channels.remove(&ch.id);
         self.mention_channels.remove(&ch.id);
+        if ch.kind.is_dm() && self.checked_call_dms.insert(ch.id.clone()) {
+            if let Some(gw) = &self.gw {
+                gw.try_send(GatewayCommand::CallConnect {
+                    channel_id: ch.id.clone(),
+                });
+            }
+        }
         self.sync_notify_shared();
 
         let token = self.cfg.token.clone();
@@ -1293,6 +1304,24 @@ impl PotacordApp {
                     self.dms = snap.dms;
                     self.voice_peers = snap.voice_states;
                     self.streams = snap.streams;
+                    self.subscribed_guilds.clear();
+                    self.checked_call_dms.clear();
+                    if let Some(gw) = &self.gw {
+                        for dm in self.dms.iter().take(10) {
+                            if self.checked_call_dms.insert(dm.id.clone()) {
+                                gw.try_send(GatewayCommand::CallConnect {
+                                    channel_id: dm.id.clone(),
+                                });
+                            }
+                        }
+                        for g in self.guilds.iter().take(10) {
+                            if self.subscribed_guilds.insert(g.id.clone()) {
+                                gw.try_send(GatewayCommand::SubscribeGuild {
+                                    guild_id: g.id.clone(),
+                                });
+                            }
+                        }
+                    }
                     if let Some(first_dm) = self.dms.first().cloned() {
                         if self.active_channel_id.is_empty() {
                             self.select_channel(&first_dm);
@@ -1368,6 +1397,63 @@ impl PotacordApp {
                         entry.retain(|m| m.id != message_id);
                     }
                 }
+                GatewayEvent::VoiceStatesBulk { peers, streams } => {
+                    for peer in peers {
+                        self.voice_peers.insert(peer.user_id.clone(), peer);
+                    }
+                    for st in streams {
+                        if !self.streams.iter().any(|s| s.stream_key == st.stream_key) {
+                            self.streams.push(st);
+                        }
+                    }
+                }
+                GatewayEvent::CallStateUpdate { channel_id, peers } => {
+                    self.voice_peers.retain(|_, p| p.channel_id != channel_id);
+                    self.streams
+                        .retain(|s| s.channel_id != channel_id || s.is_self);
+                    for peer in peers {
+                        if peer.self_stream {
+                            let sk = LiveStreamInfo::build_stream_key(
+                                "",
+                                &peer.channel_id,
+                                &peer.user_id,
+                            );
+                            if !self.streams.iter().any(|s| s.stream_key == sk) {
+                                self.streams.push(LiveStreamInfo {
+                                    stream_key: sk,
+                                    guild_id: String::new(),
+                                    channel_id: peer.channel_id.clone(),
+                                    owner_user_id: peer.user_id.clone(),
+                                    owner_name: peer.display_name.clone(),
+                                    viewer_count: 0,
+                                    is_self: peer.user_id == self.self_user.id,
+                                });
+                            }
+                        }
+                        self.voice_peers.insert(peer.user_id.clone(), peer);
+                    }
+                }
+                GatewayEvent::CallDelete { channel_id } => {
+                    self.voice_peers.retain(|_, p| p.channel_id != channel_id);
+                    self.streams.retain(|s| s.channel_id != channel_id);
+                }
+                GatewayEvent::ProfilesResolved(profs) => {
+                    for p in profs {
+                        let name = p.best_name().to_string();
+                        let av = p.avatar_url(128).unwrap_or_default();
+                        if let Some(vp) = self.voice_peers.get_mut(&p.id) {
+                            vp.display_name = name.clone();
+                            if !av.is_empty() {
+                                vp.avatar_url = av;
+                            }
+                        }
+                        for st in &mut self.streams {
+                            if st.owner_user_id == p.id {
+                                st.owner_name = name.clone();
+                            }
+                        }
+                    }
+                }
                 GatewayEvent::VoiceStateUpdate {
                     peer,
                     session_id,
@@ -1379,7 +1465,33 @@ impl PotacordApp {
                     }
                     if peer.channel_id.is_empty() {
                         self.voice_peers.remove(&peer.user_id);
+                        self.streams
+                            .retain(|s| !(s.owner_user_id == peer.user_id && !s.is_self));
                     } else {
+                        if peer.self_stream {
+                            let sk = LiveStreamInfo::build_stream_key(
+                                &peer.guild_id,
+                                &peer.channel_id,
+                                &peer.user_id,
+                            );
+                            if !self.streams.iter().any(|s| s.stream_key == sk) {
+                                self.streams.push(LiveStreamInfo {
+                                    stream_key: sk,
+                                    guild_id: peer.guild_id.clone(),
+                                    channel_id: peer.channel_id.clone(),
+                                    owner_user_id: peer.user_id.clone(),
+                                    owner_name: peer.display_name.clone(),
+                                    viewer_count: 0,
+                                    is_self: peer.user_id == self.self_user.id,
+                                });
+                            }
+                        } else if !is_self {
+                            self.streams.retain(|s| {
+                                !(s.owner_user_id == peer.user_id
+                                    && s.channel_id == peer.channel_id
+                                    && !s.is_self)
+                            });
+                        }
                         self.voice_peers.insert(peer.user_id.clone(), peer);
                     }
                 }
@@ -1555,6 +1667,15 @@ impl PotacordApp {
                 }
                 UiAsyncEvent::DmsLoaded(dms) => {
                     self.dms = dms;
+                    if let Some(gw) = &self.gw {
+                        for dm in self.dms.iter().take(10) {
+                            if self.checked_call_dms.insert(dm.id.clone()) {
+                                gw.try_send(GatewayCommand::CallConnect {
+                                    channel_id: dm.id.clone(),
+                                });
+                            }
+                        }
+                    }
                     self.sync_notify_shared();
                 }
                 UiAsyncEvent::ImageLoaded {
@@ -2011,14 +2132,34 @@ impl eframe::App for PotacordApp {
                             .dms
                             .iter()
                             .any(|d| self.unread_channels.get(&d.id).copied().unwrap_or(0) > 0);
+                        let dm_voice_count: usize = self
+                            .voice_peers
+                            .values()
+                            .filter(|p| {
+                                p.guild_id.is_empty()
+                                    && self.dms.iter().any(|d| d.id == p.channel_id)
+                            })
+                            .count();
                         let dm_sel = self.selected_view == SelectedView::Dms;
                         let dm_btn =
                             egui::Button::new(RichText::new("DM").strong().color(pal.text))
                                 .min_size(Vec2::new(48.0, 48.0))
                                 .corner_radius(CornerRadius::same(if dm_sel { 12 } else { 24 }))
                                 .fill(if dm_sel { pal.accent } else { pal.card });
-                        let dm_resp = ui.add(dm_btn);
+                        let dm_tip = if dm_voice_count > 0 {
+                            if es {
+                                format!("Mensajes Directos\n🔊 {dm_voice_count} en llamada")
+                            } else {
+                                format!("Direct Messages\n🔊 {dm_voice_count} in call")
+                            }
+                        } else if es {
+                            "Mensajes Directos".to_string()
+                        } else {
+                            "Direct Messages".to_string()
+                        };
+                        let dm_resp = ui.add(dm_btn).on_hover_text(dm_tip);
                         draw_rail_badge(ui, dm_resp.rect, dm_mentions, dm_has_unread, &pal);
+                        draw_rail_voice_badge(ui, dm_resp.rect, dm_voice_count, &pal);
                         if dm_resp.clicked() {
                             self.selected_view = SelectedView::Dms;
                         }
@@ -2028,6 +2169,12 @@ impl eframe::App for PotacordApp {
 
                         for idx in 0..self.guilds.len() {
                             let is_sel = self.selected_view == SelectedView::Guild(idx);
+                            let gid_for_vc = self.guilds[idx].id.as_str();
+                            let g_voice_count = self
+                                .voice_peers
+                                .values()
+                                .filter(|p| p.guild_id == gid_for_vc)
+                                .count();
                             let g_mentions: u32 = self.guilds[idx]
                                 .channels
                                 .iter()
@@ -2052,10 +2199,28 @@ impl eframe::App for PotacordApp {
                                     .min_size(Vec2::new(48.0, 48.0))
                                     .corner_radius(CornerRadius::same(if is_sel { 12 } else { 24 }))
                                     .fill(if is_sel { pal.accent } else { pal.card });
-                            let resp = ui.add(btn).on_hover_text(&self.guilds[idx].name);
+                            let hover_txt = if g_voice_count > 0 {
+                                if es {
+                                    format!("{}\n🔊 {g_voice_count} en voz", self.guilds[idx].name)
+                                } else {
+                                    format!("{}\n🔊 {g_voice_count} in voice", self.guilds[idx].name)
+                                }
+                            } else {
+                                self.guilds[idx].name.clone()
+                            };
+                            let resp = ui.add(btn).on_hover_text(hover_txt);
                             draw_rail_badge(ui, resp.rect, g_mentions, g_has_unread, &pal);
+                            draw_rail_voice_badge(ui, resp.rect, g_voice_count, &pal);
                             if resp.clicked() {
                                 self.selected_view = SelectedView::Guild(idx);
+                                let gid = self.guilds[idx].id.clone();
+                                if self.subscribed_guilds.insert(gid.clone()) {
+                                    if let Some(gw) = &self.gw {
+                                        gw.try_send(GatewayCommand::SubscribeGuild {
+                                            guild_id: gid.clone(),
+                                        });
+                                    }
+                                }
                                 if self.guilds[idx].channels.is_empty() {
                                     let gid = self.guilds[idx].id.clone();
                                     let token = self.cfg.token.clone();
@@ -2103,6 +2268,7 @@ impl eframe::App for PotacordApp {
                     ui.separator();
 
                     let avail_h = (ui.available_height() - 108.0).max(80.0);
+                    let mut sidebar_urls_to_fetch: Vec<String> = Vec::new();
                     ScrollArea::vertical().max_height(avail_h).show(ui, |ui| {
                         let mut clicked_ch: Option<Channel> = None;
                         match self.selected_view {
@@ -2114,13 +2280,23 @@ impl eframe::App for PotacordApp {
                                         self.unread_channels.get(&dm.id).copied().unwrap_or(0);
                                     let mentions =
                                         self.mention_channels.get(&dm.id).copied().unwrap_or(0);
+                                    let mut dm_peers: Vec<&VoicePeer> = self
+                                        .voice_peers
+                                        .values()
+                                        .filter(|p| p.channel_id == dm.id)
+                                        .collect();
+                                    dm_peers.sort_by(|a, b| {
+                                        b.speaking
+                                            .cmp(&a.speaking)
+                                            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+                                    });
                                     let badge = if dm.kind == ChannelKind::GroupDm {
                                         "👥 "
                                     } else {
                                         "@ "
                                     };
                                     let mut rt = RichText::new(format!("{badge}{}", dm.name))
-                                        .color(if sel || unread > 0 {
+                                        .color(if sel || unread > 0 || !dm_peers.is_empty() {
                                             pal.text
                                         } else {
                                             pal.muted
@@ -2132,20 +2308,41 @@ impl eframe::App for PotacordApp {
                                         if ui.selectable_label(sel, rt).clicked() {
                                             clicked_ch = Some(dm.clone());
                                         }
-                                        if mentions > 0 {
+                                        if mentions > 0 || !dm_peers.is_empty() {
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
-                                                    pill(
-                                                        ui,
-                                                        &mentions.min(99).to_string(),
-                                                        Color32::WHITE,
-                                                        pal.red,
-                                                    );
+                                                    if mentions > 0 {
+                                                        pill(
+                                                            ui,
+                                                            &mentions.min(99).to_string(),
+                                                            Color32::WHITE,
+                                                            pal.red,
+                                                        );
+                                                    }
+                                                    if !dm_peers.is_empty() {
+                                                        pill(
+                                                            ui,
+                                                            &format!("📞 {}", dm_peers.len()),
+                                                            pal.green,
+                                                            pal.green_soft,
+                                                        );
+                                                    }
                                                 },
                                             );
                                         }
                                     });
+                                    for peer in dm_peers {
+                                        render_sidebar_voice_peer(
+                                            ui,
+                                            peer,
+                                            &dm.id,
+                                            &self.streams,
+                                            &mut self.tex_cache,
+                                            &mut sidebar_urls_to_fetch,
+                                            &pal,
+                                        );
+                                    }
                                 }
                             }
                             SelectedView::Guild(i) => {
@@ -2203,52 +2400,65 @@ impl eframe::App for PotacordApp {
                                             }
                                             ChannelKind::Voice => {
                                                 let in_vc = ch.id == self.active_voice_channel_id;
-                                                if ui
-                                                    .selectable_label(
-                                                        in_vc,
-                                                        RichText::new(format!("🔊 {}", ch.name))
-                                                            .color(if in_vc {
-                                                                pal.green
-                                                            } else {
-                                                                pal.muted
-                                                            }),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    clicked_ch = Some(ch.clone());
-                                                }
-                                                // Show connected peers indented under voice channel!
-                                                let vc_peers: Vec<&VoicePeer> = self
+                                                let mut vc_peers: Vec<&VoicePeer> = self
                                                     .voice_peers
                                                     .values()
                                                     .filter(|p| p.channel_id == ch.id)
                                                     .collect();
-                                                for peer in vc_peers {
-                                                    let is_live = self.streams.iter().any(|s| {
-                                                        s.channel_id == ch.id
-                                                            && s.owner_user_id == peer.user_id
-                                                    });
-                                                    ui.horizontal(|ui| {
-                                                        ui.add_space(18.0);
-                                                        let dot = if peer.speaking {
-                                                            pal.green
-                                                        } else {
-                                                            pal.muted
-                                                        };
-                                                        ui.label(RichText::new("●").small().color(dot));
-                                                        ui.label(
-                                                            RichText::new(&peer.display_name)
-                                                                .small()
-                                                                .color(if peer.speaking {
+                                                vc_peers.sort_by(|a, b| {
+                                                    b.speaking
+                                                        .cmp(&a.speaking)
+                                                        .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+                                                });
+                                                ui.horizontal(|ui| {
+                                                    if ui
+                                                        .selectable_label(
+                                                            in_vc,
+                                                            RichText::new(format!("🔊 {}", ch.name))
+                                                                .color(if in_vc {
+                                                                    pal.green
+                                                                } else if !vc_peers.is_empty() {
                                                                     pal.text
                                                                 } else {
                                                                     pal.muted
                                                                 }),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        clicked_ch = Some(ch.clone());
+                                                    }
+                                                    if !vc_peers.is_empty() {
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                pill(
+                                                                    ui,
+                                                                    &vc_peers.len().to_string(),
+                                                                    if in_vc {
+                                                                        pal.green
+                                                                    } else {
+                                                                        pal.text
+                                                                    },
+                                                                    if in_vc {
+                                                                        pal.green_soft
+                                                                    } else {
+                                                                        pal.card
+                                                                    },
+                                                                );
+                                                            },
                                                         );
-                                                        if is_live {
-                                                            pill(ui, "LIVE", pal.red, pal.red_soft);
-                                                        }
-                                                    });
+                                                    }
+                                                });
+                                                for peer in vc_peers {
+                                                    render_sidebar_voice_peer(
+                                                        ui,
+                                                        peer,
+                                                        &ch.id,
+                                                        &self.streams,
+                                                        &mut self.tex_cache,
+                                                        &mut sidebar_urls_to_fetch,
+                                                        &pal,
+                                                    );
                                                 }
                                             }
                                             _ => {}
@@ -2261,6 +2471,9 @@ impl eframe::App for PotacordApp {
                             self.select_channel(&ch);
                         }
                     });
+                    for u in sidebar_urls_to_fetch {
+                        self.request_texture(&u);
+                    }
 
                     // Bottom user + voice controls dock
                     ui.separator();
@@ -2389,18 +2602,116 @@ impl PotacordApp {
         }
 
         if self.active_is_dm {
-            ui.horizontal(|ui| {
-                if ui
-                    .button(
-                        RichText::new(if es { "📞 Llamar DM" } else { "📞 Call DM" })
-                            .color(pal.green),
-                    )
-                    .clicked()
-                {
-                    let name = self.active_channel_name.clone();
-                    self.join_voice("", &cid, &name);
-                }
+            let mut dm_peers: Vec<VoicePeer> = self
+                .voice_peers
+                .values()
+                .filter(|p| p.channel_id == cid)
+                .cloned()
+                .collect();
+            dm_peers.sort_by(|a, b| {
+                b.speaking
+                    .cmp(&a.speaking)
+                    .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
             });
+            let mut banner_urls: Vec<String> = Vec::new();
+            if self.active_voice_channel_id == cid {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(
+                            RichText::new(if es {
+                                "🔊 En llamada — Abrir Stage"
+                            } else {
+                                "🔊 In call — Open Stage"
+                            })
+                            .color(pal.green)
+                            .strong(),
+                        )
+                        .clicked()
+                    {
+                        self.voice_stage_open = true;
+                    }
+                });
+            } else if !dm_peers.is_empty() {
+                Frame::new()
+                    .fill(pal.green_soft)
+                    .stroke(Stroke::new(1.0_f32, pal.green))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(if es {
+                                    format!("📞 Llamada activa ({})", dm_peers.len())
+                                } else {
+                                    format!("📞 Active call ({})", dm_peers.len())
+                                })
+                                .strong()
+                                .color(pal.green),
+                            );
+                            for peer in &dm_peers {
+                                if !peer.avatar_url.is_empty() {
+                                    if let Some(tex) = self.tex_cache.get(&peer.avatar_url) {
+                                        ui.image((tex.id(), Vec2::new(22.0, 22.0)));
+                                    } else {
+                                        banner_urls.push(peer.avatar_url.clone());
+                                    }
+                                }
+                                let is_live = peer.self_stream
+                                    || self.streams.iter().any(|s| {
+                                        s.channel_id == cid && s.owner_user_id == peer.user_id
+                                    });
+                                let suffix = if peer.self_deaf {
+                                    " 🔕"
+                                } else if peer.self_mute {
+                                    " 🔇"
+                                } else {
+                                    ""
+                                };
+                                ui.label(
+                                    RichText::new(format!("{}{suffix}", peer.display_name))
+                                        .small()
+                                        .color(pal.text),
+                                );
+                                if is_live {
+                                    pill(ui, "LIVE", pal.red, pal.red_soft);
+                                }
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .button(
+                                        RichText::new(if es {
+                                            "📞 Unirse a la llamada"
+                                        } else {
+                                            "📞 Join Call"
+                                        })
+                                        .strong()
+                                        .color(pal.green),
+                                    )
+                                    .clicked()
+                                {
+                                    let name = self.active_channel_name.clone();
+                                    self.join_voice("", &cid, &name);
+                                }
+                            });
+                        });
+                    });
+            } else {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(
+                            RichText::new(if es { "📞 Llamar DM" } else { "📞 Call DM" })
+                                .color(pal.green),
+                        )
+                        .clicked()
+                    {
+                        let name = self.active_channel_name.clone();
+                        self.join_voice("", &cid, &name);
+                    }
+                });
+            }
+            for u in banner_urls {
+                self.request_texture(&u);
+            }
             ui.add_space(4.0);
         }
 
@@ -3728,6 +4039,76 @@ impl PotacordApp {
         }
         self.show_login_modal = open;
     }
+}
+
+fn draw_rail_voice_badge(ui: &egui::Ui, rect: egui::Rect, voice_count: usize, pal: &theme::Palette) {
+    if voice_count == 0 {
+        return;
+    }
+    let painter = ui.painter();
+    let center = egui::pos2(rect.right() - 6.0, rect.top() + 6.0);
+    let radius = 8.0;
+    painter.circle_filled(center, radius + 1.5, pal.rail);
+    painter.circle_filled(center, radius, pal.green);
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        if voice_count > 9 {
+            "9+".to_string()
+        } else {
+            voice_count.to_string()
+        },
+        egui::FontId::proportional(9.5),
+        Color32::BLACK,
+    );
+}
+
+fn render_sidebar_voice_peer(
+    ui: &mut egui::Ui,
+    peer: &VoicePeer,
+    channel_id: &str,
+    streams: &[LiveStreamInfo],
+    tex_cache: &mut LruCache<String, TextureHandle>,
+    urls_to_fetch: &mut Vec<String>,
+    pal: &theme::Palette,
+) {
+    let is_live = peer.self_stream
+        || streams
+            .iter()
+            .any(|s| s.channel_id == channel_id && s.owner_user_id == peer.user_id);
+    ui.horizontal(|ui| {
+        ui.add_space(18.0);
+        if !peer.avatar_url.is_empty() {
+            if let Some(tex) = tex_cache.get(&peer.avatar_url) {
+                ui.image((tex.id(), Vec2::new(18.0, 18.0)));
+            } else {
+                urls_to_fetch.push(peer.avatar_url.clone());
+                let dot = if peer.speaking { pal.green } else { pal.muted };
+                ui.label(RichText::new("●").small().color(dot));
+            }
+        } else {
+            let dot = if peer.speaking { pal.green } else { pal.muted };
+            ui.label(RichText::new("●").small().color(dot));
+        }
+        let name_col = if peer.speaking {
+            pal.green
+        } else {
+            pal.text
+        };
+        ui.add(
+            egui::Label::new(RichText::new(&peer.display_name).small().color(name_col)).truncate(),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if is_live {
+                pill(ui, "LIVE", pal.red, pal.red_soft);
+            }
+            if peer.self_deaf {
+                ui.label(RichText::new("🔕").small().color(pal.muted));
+            } else if peer.self_mute {
+                ui.label(RichText::new("🔇").small().color(pal.muted));
+            }
+        });
+    });
 }
 
 fn draw_rail_badge(

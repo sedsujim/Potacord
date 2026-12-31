@@ -35,6 +35,16 @@ pub enum GatewayCommand {
         stream_key: String,
         paused: bool,
     },
+    SubscribeGuild {
+        guild_id: String,
+    },
+    CallConnect {
+        channel_id: String,
+    },
+    RequestGuildMembers {
+        guild_id: String,
+        user_ids: Vec<String>,
+    },
     Shutdown,
 }
 
@@ -42,6 +52,18 @@ pub enum GatewayCommand {
 pub enum GatewayEvent {
     Status(ConnectionStatus),
     Ready(ReadySnapshot),
+    VoiceStatesBulk {
+        peers: Vec<VoicePeer>,
+        streams: Vec<LiveStreamInfo>,
+    },
+    CallStateUpdate {
+        channel_id: String,
+        peers: Vec<VoicePeer>,
+    },
+    CallDelete {
+        channel_id: String,
+    },
+    ProfilesResolved(Vec<UserProfile>),
     MessageCreate(Message),
     MessageUpdate(Message),
     MessageDelete {
@@ -278,7 +300,28 @@ async fn run_gateway_loop(
                             break;
                         }
                         0 => {
-                            handle_dispatch(t, d, &mut self_user_id, &mut session_id, &mut resume_url, &mut profiles, &event_tx).await;
+                            let mut outbox = Vec::new();
+                            handle_dispatch(
+                                t,
+                                d,
+                                &mut self_user_id,
+                                &mut session_id,
+                                &mut resume_url,
+                                &mut profiles,
+                                &event_tx,
+                                &mut outbox,
+                            )
+                            .await;
+                            let mut send_failed = false;
+                            for payload in outbox {
+                                if sink.send(WsMsg::Text(payload.to_string().into())).await.is_err() {
+                                    send_failed = true;
+                                    break;
+                                }
+                            }
+                            if send_failed {
+                                break;
+                            }
                         }
                         _ => {}
                     }
@@ -344,7 +387,59 @@ fn encode_command(cmd: GatewayCommand) -> Option<Value> {
             "op": 22,
             "d": { "stream_key": stream_key, "paused": paused }
         })),
+        GatewayCommand::SubscribeGuild { guild_id } => Some(json!({
+            "op": 14,
+            "d": {
+                "guild_id": guild_id,
+                "typing": true,
+                "activities": true,
+                "threads": false
+            }
+        })),
+        GatewayCommand::CallConnect { channel_id } => Some(json!({
+            "op": 13,
+            "d": {
+                "channel_id": channel_id
+            }
+        })),
+        GatewayCommand::RequestGuildMembers { guild_id, user_ids } => {
+            if guild_id.is_empty() || user_ids.is_empty() {
+                None
+            } else {
+                Some(json!({
+                    "op": 8,
+                    "d": {
+                        "guild_id": guild_id,
+                        "user_ids": user_ids,
+                        "presences": false
+                    }
+                }))
+            }
+        }
         GatewayCommand::Shutdown => None,
+    }
+}
+
+fn enqueue_missing_member_requests(
+    missing_by_guild: HashMap<String, Vec<String>>,
+    outbox: &mut Vec<Value>,
+) {
+    for (gid, mut ids) in missing_by_guild {
+        if gid.is_empty() || ids.is_empty() {
+            continue;
+        }
+        ids.sort();
+        ids.dedup();
+        for chunk in ids.chunks(100) {
+            outbox.push(json!({
+                "op": 8,
+                "d": {
+                    "guild_id": gid,
+                    "user_ids": chunk,
+                    "presences": false
+                }
+            }));
+        }
     }
 }
 
@@ -356,6 +451,7 @@ async fn handle_dispatch(
     resume_url: &mut String,
     profiles: &mut HashMap<String, UserProfile>,
     event_tx: &mpsc::Sender<GatewayEvent>,
+    outbox: &mut Vec<Value>,
 ) {
     match t {
         "READY" => {
@@ -368,14 +464,90 @@ async fn handle_dispatch(
             for (k, v) in &snap.profiles {
                 profiles.insert(k.clone(), v.clone());
             }
+            let mut missing_by_guild: HashMap<String, Vec<String>> = HashMap::new();
+            for peer in snap.voice_states.values() {
+                if !peer.guild_id.is_empty() && !profiles.contains_key(&peer.user_id) {
+                    missing_by_guild
+                        .entry(peer.guild_id.clone())
+                        .or_default()
+                        .push(peer.user_id.clone());
+                }
+            }
+            enqueue_missing_member_requests(missing_by_guild, outbox);
             info!(
-                "READY: user={} guilds={} dms={} profiles={}",
+                "READY: user={} guilds={} dms={} profiles={} voice_peers={}",
                 snap.user.username,
                 snap.guilds.len(),
                 snap.dms.len(),
-                snap.profiles.len()
+                snap.profiles.len(),
+                snap.voice_states.len()
             );
             let _ = event_tx.send(GatewayEvent::Ready(snap)).await;
+        }
+        "READY_SUPPLEMENTAL" => {
+            let (peers, streams, missing_by_guild) =
+                extract_ready_supplemental(d, self_user_id, profiles);
+            info!(
+                "READY_SUPPLEMENTAL: voice_peers={} streams={} missing_guilds={}",
+                peers.len(),
+                streams.len(),
+                missing_by_guild.len()
+            );
+            enqueue_missing_member_requests(missing_by_guild, outbox);
+            if !peers.is_empty() || !streams.is_empty() {
+                let _ = event_tx
+                    .send(GatewayEvent::VoiceStatesBulk { peers, streams })
+                    .await;
+            }
+        }
+        "GUILD_CREATE" => {
+            let gid = str_field(d, "id");
+            if let Some(members) = d.get("members").and_then(Value::as_array) {
+                for m in members {
+                    if let Some(p) = parse_member_profile(m) {
+                        profiles.insert(p.id.clone(), p);
+                    }
+                }
+            }
+            let mut peers = Vec::new();
+            let mut streams = Vec::new();
+            let mut missing = Vec::new();
+            if let Some(vs_arr) = d.get("voice_states").and_then(Value::as_array) {
+                for vs in vs_arr {
+                    if let Some((peer, stream_opt)) =
+                        parse_voice_state_entry(vs, &gid, self_user_id, profiles)
+                    {
+                        if !profiles.contains_key(&peer.user_id) {
+                            missing.push(peer.user_id.clone());
+                        }
+                        peers.push(peer);
+                        if let Some(st) = stream_opt {
+                            streams.push(st);
+                        }
+                    }
+                }
+            }
+            if !missing.is_empty() && !gid.is_empty() {
+                let mut map = HashMap::new();
+                map.insert(gid, missing);
+                enqueue_missing_member_requests(map, outbox);
+            }
+            if !peers.is_empty() || !streams.is_empty() {
+                let _ = event_tx
+                    .send(GatewayEvent::VoiceStatesBulk { peers, streams })
+                    .await;
+            }
+        }
+        "GUILD_MEMBERS_CHUNK" => {
+            let resolved = parse_guild_members_chunk(d);
+            for p in &resolved {
+                profiles.insert(p.id.clone(), p.clone());
+            }
+            if !resolved.is_empty() {
+                let _ = event_tx
+                    .send(GatewayEvent::ProfilesResolved(resolved))
+                    .await;
+            }
         }
         "MESSAGE_CREATE" => {
             let msg = parse_message_value(d, "");
@@ -404,31 +576,39 @@ async fn handle_dispatch(
             let cid = str_field(d, "channel_id");
             let gid = str_field(d, "guild_id");
             let sid = str_field(d, "session_id");
-            let prof = profiles.get(&uid);
-            let mut display_name = prof.map(|p| p.best_name().to_string()).unwrap_or_default();
-            let mut avatar_url = prof.and_then(|p| p.avatar_url(128)).unwrap_or_default();
-            if let Some(member_user) = d.get("member").and_then(|m| m.get("user")) {
-                let p = parse_profile(member_user);
-                if display_name.is_empty() {
-                    display_name = p.best_name().to_string();
+            if let Some(member) = d.get("member") {
+                if let Some(p) = parse_member_profile(member) {
+                    profiles.insert(p.id.clone(), p);
                 }
-                if avatar_url.is_empty() {
-                    avatar_url = p.avatar_url(128).unwrap_or_default();
-                }
-                profiles.insert(p.id.clone(), p);
             }
-            if display_name.is_empty() {
-                display_name = uid.clone();
+            let prof = profiles.get(&uid);
+            let display_name = prof
+                .map(|p| p.best_name().to_string())
+                .unwrap_or_else(|| uid.clone());
+            let avatar_url = prof.and_then(|p| p.avatar_url(128)).unwrap_or_default();
+            if !cid.is_empty() && !gid.is_empty() && !uid.is_empty() && !profiles.contains_key(&uid) {
+                let mut map = HashMap::new();
+                map.insert(gid.clone(), vec![uid.clone()]);
+                enqueue_missing_member_requests(map, outbox);
             }
             let is_self = !self_user_id.is_empty() && uid == *self_user_id;
+            let self_mute = d.get("self_mute").and_then(Value::as_bool).unwrap_or(false)
+                || d.get("mute").and_then(Value::as_bool).unwrap_or(false);
+            let self_deaf = d.get("self_deaf").and_then(Value::as_bool).unwrap_or(false)
+                || d.get("deaf").and_then(Value::as_bool).unwrap_or(false);
+            let self_stream = d
+                .get("self_stream")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let peer = VoicePeer {
                 user_id: uid,
                 display_name,
                 avatar_url,
                 channel_id: cid,
                 guild_id: gid,
-                self_mute: d.get("self_mute").and_then(Value::as_bool).unwrap_or(false),
-                self_deaf: d.get("self_deaf").and_then(Value::as_bool).unwrap_or(false),
+                self_mute,
+                self_deaf,
+                self_stream,
                 ..Default::default()
             };
             let _ = event_tx
@@ -492,36 +672,31 @@ async fn handle_dispatch(
             }
         }
         "CALL_CREATE" | "CALL_UPDATE" => {
+            let (cid, peers, self_vs) = parse_call_voice_states(d, self_user_id, profiles);
+            if !cid.is_empty() {
+                let _ = event_tx
+                    .send(GatewayEvent::CallStateUpdate {
+                        channel_id: cid,
+                        peers,
+                    })
+                    .await;
+            }
+            if let Some((peer, sid)) = self_vs {
+                let _ = event_tx
+                    .send(GatewayEvent::VoiceStateUpdate {
+                        peer,
+                        session_id: sid,
+                        is_self: true,
+                    })
+                    .await;
+            }
+        }
+        "CALL_DELETE" => {
             let cid = str_field(d, "channel_id");
-            if let Some(vs_arr) = d.get("voice_states").and_then(Value::as_array) {
-                for vs in vs_arr {
-                    let uid = str_field(vs, "user_id");
-                    let sid = str_field(vs, "session_id");
-                    if uid.is_empty() {
-                        continue;
-                    }
-                    let prof = profiles.get(&uid);
-                    let peer = VoicePeer {
-                        user_id: uid.clone(),
-                        display_name: prof
-                            .map(|p| p.best_name().to_string())
-                            .unwrap_or_else(|| uid.clone()),
-                        avatar_url: prof.and_then(|p| p.avatar_url(128)).unwrap_or_default(),
-                        channel_id: cid.clone(),
-                        guild_id: String::new(),
-                        self_mute: vs.get("self_mute").and_then(Value::as_bool).unwrap_or(false),
-                        self_deaf: vs.get("self_deaf").and_then(Value::as_bool).unwrap_or(false),
-                        ..Default::default()
-                    };
-                    let is_self = !self_user_id.is_empty() && uid == *self_user_id;
-                    let _ = event_tx
-                        .send(GatewayEvent::VoiceStateUpdate {
-                            peer,
-                            session_id: sid,
-                            is_self,
-                        })
-                        .await;
-                }
+            if !cid.is_empty() {
+                let _ = event_tx
+                    .send(GatewayEvent::CallDelete { channel_id: cid })
+                    .await;
             }
         }
         _ => {}
@@ -535,6 +710,187 @@ fn parse_profile(u: &Value) -> UserProfile {
         display_name: str_field(u, "global_name"),
         avatar: str_field(u, "avatar"),
     }
+}
+
+fn parse_member_profile(member: &Value) -> Option<UserProfile> {
+    let user = member.get("user")?;
+    let mut p = parse_profile(user);
+    if p.id.is_empty() {
+        return None;
+    }
+    let nick = str_field(member, "nick");
+    if !nick.is_empty() {
+        p.display_name = nick;
+    }
+    Some(p)
+}
+
+fn parse_voice_state_entry(
+    vs: &Value,
+    guild_id: &str,
+    self_user_id: &str,
+    profiles: &HashMap<String, UserProfile>,
+) -> Option<(VoicePeer, Option<LiveStreamInfo>)> {
+    let uid = str_field(vs, "user_id");
+    let cid = str_field(vs, "channel_id");
+    if uid.is_empty() || cid.is_empty() {
+        return None;
+    }
+    let prof = profiles.get(&uid);
+    let display_name = prof
+        .map(|p| p.best_name().to_string())
+        .unwrap_or_else(|| uid.clone());
+    let avatar_url = prof.and_then(|p| p.avatar_url(128)).unwrap_or_default();
+    let self_mute = vs.get("self_mute").and_then(Value::as_bool).unwrap_or(false)
+        || vs.get("mute").and_then(Value::as_bool).unwrap_or(false);
+    let self_deaf = vs.get("self_deaf").and_then(Value::as_bool).unwrap_or(false)
+        || vs.get("deaf").and_then(Value::as_bool).unwrap_or(false);
+    let self_stream = vs
+        .get("self_stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let peer = VoicePeer {
+        user_id: uid.clone(),
+        display_name: display_name.clone(),
+        avatar_url,
+        channel_id: cid.clone(),
+        guild_id: guild_id.to_string(),
+        self_mute,
+        self_deaf,
+        self_stream,
+        ..Default::default()
+    };
+    let stream = if self_stream {
+        Some(LiveStreamInfo {
+            stream_key: LiveStreamInfo::build_stream_key(guild_id, &cid, &uid),
+            guild_id: guild_id.to_string(),
+            channel_id: cid,
+            owner_user_id: uid.clone(),
+            owner_name: display_name,
+            viewer_count: 0,
+            is_self: !self_user_id.is_empty() && uid == self_user_id,
+        })
+    } else {
+        None
+    };
+    Some((peer, stream))
+}
+
+pub fn extract_ready_supplemental(
+    d: &Value,
+    self_user_id: &str,
+    profiles: &mut HashMap<String, UserProfile>,
+) -> (Vec<VoicePeer>, Vec<LiveStreamInfo>, HashMap<String, Vec<String>>) {
+    let mut peers = Vec::new();
+    let mut streams = Vec::new();
+    let mut missing_by_guild: HashMap<String, Vec<String>> = HashMap::new();
+
+    if let Some(merged_guilds) = d.get("merged_members").and_then(Value::as_array) {
+        for mg in merged_guilds {
+            if let Some(arr) = mg.as_array() {
+                for m in arr {
+                    let uid = str_field(m, "user_id");
+                    let nick = str_field(m, "nick");
+                    if !uid.is_empty() && !nick.is_empty() {
+                        profiles
+                            .entry(uid.clone())
+                            .and_modify(|p| {
+                                if p.display_name.is_empty() {
+                                    p.display_name = nick.clone();
+                                }
+                            })
+                            .or_insert_with(|| UserProfile {
+                                id: uid,
+                                username: String::new(),
+                                display_name: nick,
+                                avatar: String::new(),
+                            });
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(guilds) = d.get("guilds").and_then(Value::as_array) {
+        for g in guilds {
+            let gid = str_field(g, "id");
+            if let Some(vs_arr) = g.get("voice_states").and_then(Value::as_array) {
+                for vs in vs_arr {
+                    if let Some((peer, stream_opt)) =
+                        parse_voice_state_entry(vs, &gid, self_user_id, profiles)
+                    {
+                        if !gid.is_empty() && !profiles.contains_key(&peer.user_id) {
+                            missing_by_guild
+                                .entry(gid.clone())
+                                .or_default()
+                                .push(peer.user_id.clone());
+                        }
+                        peers.push(peer);
+                        if let Some(st) = stream_opt {
+                            streams.push(st);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (peers, streams, missing_by_guild)
+}
+
+pub fn parse_guild_members_chunk(d: &Value) -> Vec<UserProfile> {
+    let mut out = Vec::new();
+    if let Some(members) = d.get("members").and_then(Value::as_array) {
+        for m in members {
+            if let Some(p) = parse_member_profile(m) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_call_voice_states(
+    d: &Value,
+    self_user_id: &str,
+    profiles: &HashMap<String, UserProfile>,
+) -> (String, Vec<VoicePeer>, Option<(VoicePeer, String)>) {
+    let cid = str_field(d, "channel_id");
+    let mut peers = Vec::new();
+    let mut self_vs = None;
+    if let Some(vs_arr) = d.get("voice_states").and_then(Value::as_array) {
+        for vs in vs_arr {
+            let uid = str_field(vs, "user_id");
+            let sid = str_field(vs, "session_id");
+            if uid.is_empty() {
+                continue;
+            }
+            let prof = profiles.get(&uid);
+            let peer = VoicePeer {
+                user_id: uid.clone(),
+                display_name: prof
+                    .map(|p| p.best_name().to_string())
+                    .unwrap_or_else(|| uid.clone()),
+                avatar_url: prof.and_then(|p| p.avatar_url(128)).unwrap_or_default(),
+                channel_id: cid.clone(),
+                guild_id: String::new(),
+                self_mute: vs.get("self_mute").and_then(Value::as_bool).unwrap_or(false)
+                    || vs.get("mute").and_then(Value::as_bool).unwrap_or(false),
+                self_deaf: vs.get("self_deaf").and_then(Value::as_bool).unwrap_or(false)
+                    || vs.get("deaf").and_then(Value::as_bool).unwrap_or(false),
+                self_stream: vs
+                    .get("self_stream")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                ..Default::default()
+            };
+            if !self_user_id.is_empty() && uid == self_user_id && !sid.is_empty() {
+                self_vs = Some((peer.clone(), sid));
+            }
+            peers.push(peer);
+        }
+    }
+    (cid, peers, self_vs)
 }
 
 pub fn extract_ready_snapshot(d: &Value) -> ReadySnapshot {
@@ -615,39 +971,22 @@ pub fn extract_ready_snapshot(d: &Value) -> ReadySnapshot {
                 }
                 channels.sort_by_key(|c| c.position);
             }
+            if let Some(members) = g.get("members").and_then(Value::as_array) {
+                for m in members {
+                    if let Some(p) = parse_member_profile(m) {
+                        snap.profiles.insert(p.id.clone(), p);
+                    }
+                }
+            }
             if let Some(vs_arr) = g.get("voice_states").and_then(Value::as_array) {
                 for vs in vs_arr {
-                    let uid = str_field(vs, "user_id");
-                    let cid = str_field(vs, "channel_id");
-                    if uid.is_empty() || cid.is_empty() {
-                        continue;
-                    }
-                    let prof = snap.profiles.get(&uid);
-                    let peer = VoicePeer {
-                        user_id: uid.clone(),
-                        display_name: prof
-                            .map(|p| p.best_name().to_string())
-                            .unwrap_or_else(|| uid.clone()),
-                        avatar_url: prof.and_then(|p| p.avatar_url(128)).unwrap_or_default(),
-                        channel_id: cid.clone(),
-                        guild_id: gid.clone(),
-                        self_mute: vs.get("self_mute").and_then(Value::as_bool).unwrap_or(false),
-                        self_deaf: vs.get("self_deaf").and_then(Value::as_bool).unwrap_or(false),
-                        ..Default::default()
-                    };
-                    snap.voice_states.insert(uid.clone(), peer);
-                    if vs.get("self_stream").and_then(Value::as_bool).unwrap_or(false) {
-                        snap.streams.push(LiveStreamInfo {
-                            stream_key: LiveStreamInfo::build_stream_key(&gid, &cid, &uid),
-                            guild_id: gid.clone(),
-                            channel_id: cid,
-                            owner_user_id: uid.clone(),
-                            owner_name: prof
-                                .map(|p| p.best_name().to_string())
-                                .unwrap_or_else(|| uid.clone()),
-                            viewer_count: 0,
-                            is_self: uid == snap.user.id,
-                        });
+                    if let Some((peer, stream_opt)) =
+                        parse_voice_state_entry(vs, &gid, &snap.user.id, &snap.profiles)
+                    {
+                        snap.voice_states.insert(peer.user_id.clone(), peer);
+                        if let Some(st) = stream_opt {
+                            snap.streams.push(st);
+                        }
                     }
                 }
             }
@@ -719,5 +1058,72 @@ mod tests {
         assert_eq!(snap.guilds[0].channels[0].name, "general");
         assert_eq!(snap.streams.len(), 1);
         assert_eq!(snap.streams[0].stream_key, "guild:500:501:200");
+    }
+
+    #[test]
+    fn ready_supplemental_and_member_chunk_and_call_states() {
+        let mut profiles = HashMap::new();
+        profiles.insert(
+            "200".to_string(),
+            UserProfile {
+                id: "200".to_string(),
+                username: "friend".to_string(),
+                display_name: "Friend".to_string(),
+                avatar: "av2".to_string(),
+            },
+        );
+        let supp = json!({
+            "merged_members": [
+                [{ "user_id": "300", "nick": "ServerNick" }]
+            ],
+            "guilds": [
+                {
+                    "id": "500",
+                    "voice_states": [
+                        { "user_id": "200", "channel_id": "501", "self_mute": true, "self_stream": true },
+                        { "user_id": "300", "channel_id": "501", "deaf": true },
+                        { "user_id": "400", "channel_id": "502" }
+                    ]
+                }
+            ]
+        });
+        let (peers, streams, missing) = extract_ready_supplemental(&supp, "100", &mut profiles);
+        assert_eq!(peers.len(), 3);
+        assert_eq!(streams.len(), 1);
+        assert_eq!(peers[0].display_name, "Friend");
+        assert!(peers[0].self_mute);
+        assert!(peers[0].self_stream);
+        assert_eq!(peers[1].display_name, "ServerNick");
+        assert!(peers[1].self_deaf);
+        assert_eq!(missing.get("500").cloned(), Some(vec!["400".to_string()]));
+
+        let chunk = json!({
+            "guild_id": "500",
+            "members": [
+                {
+                    "nick": "FourHundred",
+                    "user": { "id": "400", "username": "u400", "global_name": "Global400", "avatar": "av4" }
+                }
+            ]
+        });
+        let resolved = parse_guild_members_chunk(&chunk);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].id, "400");
+        assert_eq!(resolved[0].display_name, "FourHundred");
+        assert_eq!(resolved[0].avatar, "av4");
+
+        let call = json!({
+            "channel_id": "999",
+            "voice_states": [
+                { "user_id": "200", "session_id": "s2", "self_mute": false },
+                { "user_id": "100", "session_id": "s1", "self_deaf": true }
+            ]
+        });
+        let (cid, cpeers, self_vs) = parse_call_voice_states(&call, "100", &profiles);
+        assert_eq!(cid, "999");
+        assert_eq!(cpeers.len(), 2);
+        assert_eq!(cpeers[0].display_name, "Friend");
+        assert!(self_vs.is_some());
+        assert_eq!(self_vs.unwrap().1, "s1");
     }
 }
