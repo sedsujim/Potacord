@@ -192,6 +192,59 @@ impl VoiceProcessingSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationMode {
+    DmsAndMentions,
+    AllMessages,
+    Off,
+}
+
+impl Default for NotificationMode {
+    fn default() -> Self {
+        Self::DmsAndMentions
+    }
+}
+
+impl NotificationMode {
+    pub const ALL: [NotificationMode; 3] = [
+        Self::DmsAndMentions,
+        Self::AllMessages,
+        Self::Off,
+    ];
+
+    pub fn label(self, es: bool) -> &'static str {
+        match (self, es) {
+            (Self::DmsAndMentions, true) => "DMs y menciones",
+            (Self::DmsAndMentions, false) => "DMs & mentions",
+            (Self::AllMessages, true) => "Todos",
+            (Self::AllMessages, false) => "All messages",
+            (Self::Off, true) => "Desactivadas",
+            (Self::Off, false) => "Off",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationSettings {
+    pub mode: NotificationMode,
+    pub desktop_popups: bool,
+    pub play_sound: bool,
+    pub notify_when_focused: bool,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            mode: NotificationMode::DmsAndMentions,
+            desktop_popups: true,
+            play_sound: true,
+            notify_when_focused: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -203,6 +256,7 @@ pub struct AppConfig {
     pub mic_gain: f32,
     pub vad_threshold: f32,
     pub voice_processing: VoiceProcessingSettings,
+    pub notifications: NotificationSettings,
     pub start_muted: bool,
     pub go_live_preset: GoLivePreset,
     pub go_live_bitrate_kbps: u32,
@@ -221,6 +275,7 @@ impl Default for AppConfig {
             mic_gain: 1.0,
             vad_threshold: 0.018,
             voice_processing: VoiceProcessingSettings::default(),
+            notifications: NotificationSettings::default(),
             start_muted: false,
             go_live_preset: GoLivePreset::P720Fps60,
             go_live_bitrate_kbps: 4500,

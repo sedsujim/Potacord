@@ -20,13 +20,16 @@ fn main() {
     let out_obj = out_dir.join("potacord_res.o");
 
     let windres = {
-        let candidate = PathBuf::from(env::var("USERPROFILE").unwrap_or_default())
+        let local_w64 = PathBuf::from(env::var("USERPROFILE").unwrap_or_default())
             .join(".local")
             .join("w64devkit")
             .join("bin")
             .join("windres.exe");
-        if candidate.exists() {
-            candidate
+        let msys_mingw = PathBuf::from(r"C:\msys64\mingw64\bin\windres.exe");
+        if local_w64.exists() {
+            local_w64
+        } else if msys_mingw.exists() {
+            msys_mingw
         } else {
             PathBuf::from("windres.exe")
         }

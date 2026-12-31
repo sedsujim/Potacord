@@ -2,6 +2,11 @@
 **/*.rs.bk
 config.json
 *.log
+potacord.log
 *.pdb
+*.old.exe
+*.old_*.exe
+.vscode/
+.vs/
 .DS_Store
 Thumbs.db

@@ -750,25 +750,44 @@ pub fn parse_message_value(item: &Value, default_guild_id: &str) -> Message {
             }
         }
     }
-    let (reply_author, reply_preview) = if let Some(ref_msg) = item.get("referenced_message") {
-        let ra = ref_msg.get("author").unwrap_or(&Value::Null);
-        let rname = {
-            let rgn = str_field(ra, "global_name");
-            if !rgn.is_empty() {
-                rgn
+    let (reply_author, reply_author_id, reply_preview) =
+        if let Some(ref_msg) = item.get("referenced_message") {
+            let ra = ref_msg.get("author").unwrap_or(&Value::Null);
+            let rname = {
+                let rgn = str_field(ra, "global_name");
+                if !rgn.is_empty() {
+                    rgn
+                } else {
+                    str_field(ra, "username")
+                }
+            };
+            let rid = str_field(ra, "id");
+            let rcontent = str_field(ref_msg, "content");
+            if !rname.is_empty() {
+                (
+                    Some(rname),
+                    if rid.is_empty() { None } else { Some(rid) },
+                    Some(rcontent.chars().take(60).collect()),
+                )
             } else {
-                str_field(ra, "username")
+                (None, None, None)
             }
-        };
-        let rcontent = str_field(ref_msg, "content");
-        if !rname.is_empty() {
-            (Some(rname), Some(rcontent.chars().take(60).collect()))
         } else {
-            (None, None)
+            (None, None, None)
+        };
+    let mention_everyone = item
+        .get("mention_everyone")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut mention_user_ids = Vec::new();
+    if let Some(arr) = item.get("mentions").and_then(Value::as_array) {
+        for u in arr {
+            let uid = str_field(u, "id");
+            if !uid.is_empty() {
+                mention_user_ids.push(uid);
+            }
         }
-    } else {
-        (None, None)
-    };
+    }
     let gid = {
         let g = str_field(item, "guild_id");
         if g.is_empty() {
@@ -789,7 +808,10 @@ pub fn parse_message_value(item: &Value, default_guild_id: &str) -> Message {
         attachments,
         embeds,
         reply_author,
+        reply_author_id,
         reply_preview,
+        mention_everyone,
+        mention_user_ids,
     }
 }
 
@@ -838,5 +860,43 @@ mod tests {
         ));
         assert!(!is_direct_media_url("https://klipy.com/gifs/fuegos-artificiales-feliz-ano-nuevo"));
         assert!(!is_direct_media_url("look at https://example.com/a.gif"));
+    }
+
+    #[test]
+    fn parses_mentions_and_everyone_and_reply_author_id() {
+        let msg_json = json!({
+            "id": "10",
+            "channel_id": "20",
+            "guild_id": "30",
+            "author": { "id": "99", "username": "friend" },
+            "content": "hey <@42> check this",
+            "timestamp": "2026-12-31T01:02:03Z",
+            "mention_everyone": false,
+            "mentions": [{ "id": "42", "username": "me" }],
+            "referenced_message": {
+                "author": { "id": "77", "username": "orig" },
+                "content": "previous"
+            }
+        });
+        let m = parse_message_value(&msg_json, "");
+        assert!(!m.mention_everyone);
+        assert_eq!(m.mention_user_ids, vec!["42".to_string()]);
+        assert_eq!(m.reply_author_id.as_deref(), Some("77"));
+        assert!(m.mentions_user("42"));
+        assert!(m.mentions_user("77"));
+        assert!(!m.mentions_user("88"));
+
+        let everyone_json = json!({
+            "id": "11",
+            "channel_id": "20",
+            "guild_id": "30",
+            "author": { "id": "99", "username": "friend" },
+            "content": "@everyone hi",
+            "mention_everyone": true
+        });
+        let e = parse_message_value(&everyone_json, "");
+        assert!(e.mention_everyone);
+        assert!(e.mentions_user("88"));
+        assert!(!e.mentions_user(""));
     }
 }

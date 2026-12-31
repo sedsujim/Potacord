@@ -14,9 +14,9 @@ use potacord_core::gateway::spawn_gateway;
 use potacord_core::{
     AppConfig, Channel, ChannelKind, ConnectionStatus, CustomEmoji, DirectLoginResult, DiscordRest,
     GatewayCommand, GatewayEvent, GatewayHandle, GifItem, GoLivePreset, Guild, Language,
-    LiveStreamInfo, Message, MetricsSampler, QrAuthEvent, QrAuthHandle, RuntimeMetrics, UiTheme,
-    UserSelf, VoicePeer, VoiceProfile, VoiceStatus, is_direct_media_url, spawn_discord_qr_auth,
-    spawn_wifi_qr_auth,
+    LiveStreamInfo, Message, MetricsSampler, NotificationMode, NotificationSettings, QrAuthEvent,
+    QrAuthHandle, RuntimeMetrics, UiTheme, UserSelf, VoicePeer, VoiceProfile, VoiceStatus,
+    is_direct_media_url, sort_dm_channels_desc, spawn_discord_qr_auth, spawn_wifi_qr_auth,
 };
 use potacord_video::{
     EncoderBackend, StreamConnectParams, StreamEvent, StreamHandle, spawn_stream_engine,
@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
 use tokio::sync::{Semaphore, mpsc};
-use tray::{TrayEvent, TrayHandle};
+use tray::{TrayEvent, TrayHandle, TrayNotifier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectedView {
@@ -159,6 +159,152 @@ const UNICODE_EMOJI_GROUPS: &[(&str, &[&str])] = &[
     ),
 ];
 
+struct NotifyShared {
+    self_user_id: String,
+    active_channel_id: String,
+    voice_stage_open: bool,
+    hidden_in_tray: bool,
+    window_focused: bool,
+    es: bool,
+    settings: NotificationSettings,
+    dm_names: HashMap<String, String>,
+    dm_is_group: HashMap<String, bool>,
+    guild_channel_info: HashMap<String, (String, String)>, // channel_id -> (guild_name, channel_name)
+    last_notify_ms: u64,
+}
+
+impl NotifyShared {
+    fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            self_user_id: String::new(),
+            active_channel_id: String::new(),
+            voice_stage_open: false,
+            hidden_in_tray: false,
+            window_focused: true,
+            es: cfg.language == Language::Es,
+            settings: cfg.notifications.clone(),
+            dm_names: HashMap::new(),
+            dm_is_group: HashMap::new(),
+            guild_channel_info: HashMap::new(),
+            last_notify_ms: 0,
+        }
+    }
+}
+
+fn format_notification_body(msg: &Message, es: bool) -> String {
+    let trimmed = msg.content.trim();
+    if !trimmed.is_empty() {
+        let mut s: String = trimmed.replace(['\r', '\n'], " ").chars().take(160).collect();
+        if trimmed.chars().count() > 160 {
+            s.push('…');
+        }
+        return s;
+    }
+    if !msg.attachments.is_empty() {
+        if msg.attachments.len() == 1 {
+            return if es {
+                format!("📎 Adjunto: {}", msg.attachments[0].filename)
+            } else {
+                format!("📎 Attachment: {}", msg.attachments[0].filename)
+            };
+        }
+        return if es {
+            format!("📎 {} archivos adjuntos", msg.attachments.len())
+        } else {
+            format!("📎 {} attachments", msg.attachments.len())
+        };
+    }
+    if !msg.embeds.is_empty() {
+        if msg.embeds.iter().any(|e| e.kind == "gifv") {
+            return "GIF".to_string();
+        }
+        return if es {
+            "🖼 Imagen / enlace".to_string()
+        } else {
+            "🖼 Image / embed".to_string()
+        };
+    }
+    if es {
+        "Nuevo mensaje".to_string()
+    } else {
+        "New message".to_string()
+    }
+}
+
+fn maybe_dispatch_notification(
+    shared: &Arc<Mutex<NotifyShared>>,
+    notifier: &TrayNotifier,
+    msg: &Message,
+) {
+    let (title, body, channel_id, show_popup, play_sound) = {
+        let Ok(mut st) = shared.lock() else {
+            return;
+        };
+        if st.settings.mode == NotificationMode::Off {
+            return;
+        }
+        if !st.settings.desktop_popups && !st.settings.play_sound {
+            return;
+        }
+        if st.self_user_id.is_empty() || msg.author_id == st.self_user_id {
+            return;
+        }
+        let is_dm = msg.guild_id.is_empty() || st.dm_names.contains_key(&msg.channel_id);
+        let is_mention = msg.mentions_user(&st.self_user_id);
+        let should_notify = match st.settings.mode {
+            NotificationMode::Off => false,
+            NotificationMode::AllMessages => true,
+            NotificationMode::DmsAndMentions => is_dm || is_mention,
+        };
+        if !should_notify {
+            return;
+        }
+        let viewing_channel = !st.hidden_in_tray
+            && st.window_focused
+            && !st.voice_stage_open
+            && st.active_channel_id == msg.channel_id;
+        if viewing_channel && !st.settings.notify_when_focused {
+            return;
+        }
+        let now = now_ms();
+        if now.saturating_sub(st.last_notify_ms) < 1200 {
+            return;
+        }
+        st.last_notify_ms = now;
+
+        let title = if is_dm {
+            let is_group = st
+                .dm_is_group
+                .get(&msg.channel_id)
+                .copied()
+                .unwrap_or(false);
+            if is_group {
+                let gname = st
+                    .dm_names
+                    .get(&msg.channel_id)
+                    .map(|s| s.as_str())
+                    .unwrap_or("Group DM");
+                format!("{} • {gname}", msg.author_name)
+            } else {
+                msg.author_name.clone()
+            }
+        } else if let Some((gname, cname)) = st.guild_channel_info.get(&msg.channel_id) {
+            format!("{} (#{cname} • {gname})", msg.author_name)
+        } else {
+            msg.author_name.clone()
+        };
+        let body = format_notification_body(msg, st.es);
+        (
+            title,
+            body,
+            msg.channel_id.clone(),
+            st.settings.desktop_popups,
+            st.settings.play_sound,
+        )
+    };
+    notifier.show_notification(&title, &body, &channel_id, show_popup, play_sound);
+}
+
 struct PotacordApp {
     rt: Arc<Runtime>,
     rest: DiscordRest,
@@ -166,11 +312,16 @@ struct PotacordApp {
     img_sem: Arc<Semaphore>,
     egui_ctx: egui::Context,
 
-    // System tray
+    // System tray & notifications
     tray: Option<TrayHandle>,
+    tray_notifier: TrayNotifier,
     tray_rx: Option<std::sync::mpsc::Receiver<TrayEvent>>,
+    notify_shared: Arc<Mutex<NotifyShared>>,
     hidden_in_tray: bool,
+    window_focused: bool,
     force_quit: bool,
+    unread_channels: HashMap<String, u32>,
+    mention_channels: HashMap<String, u32>,
 
     // Event buses
     gw_tx: mpsc::Sender<GatewayEvent>,
@@ -284,6 +435,11 @@ impl PotacordApp {
             Some((h, r)) => (Some(h), Some(r)),
             None => (None, None),
         };
+        let tray_notifier = tray
+            .as_ref()
+            .map(|t| t.notifier())
+            .unwrap_or_default();
+        let notify_shared = Arc::new(Mutex::new(NotifyShared::from_config(&cfg)));
 
         let logo_tex = image::load_from_memory(include_bytes!("../../../assets/potacord_icon_64.png"))
             .ok()
@@ -301,9 +457,14 @@ impl PotacordApp {
             img_sem: Arc::new(Semaphore::new(2)),
             egui_ctx: ctx,
             tray,
+            tray_notifier,
             tray_rx,
+            notify_shared,
             hidden_in_tray: false,
+            window_focused: true,
             force_quit: false,
+            unread_channels: HashMap::new(),
+            mention_channels: HashMap::new(),
             gw_tx,
             gw_rx,
             gw: None,
@@ -431,6 +592,47 @@ impl PotacordApp {
         }
     }
 
+    fn sync_notify_shared(&self) {
+        if let Ok(mut st) = self.notify_shared.lock() {
+            st.self_user_id = self.self_user.id.clone();
+            st.active_channel_id = self.active_channel_id.clone();
+            st.voice_stage_open = self.voice_stage_open;
+            st.hidden_in_tray = self.hidden_in_tray;
+            st.window_focused = self.window_focused;
+            st.es = self.es();
+            st.settings = self.cfg.notifications.clone();
+            st.dm_names.clear();
+            st.dm_is_group.clear();
+            for dm in &self.dms {
+                st.dm_names.insert(dm.id.clone(), dm.name.clone());
+                st.dm_is_group
+                    .insert(dm.id.clone(), dm.kind == ChannelKind::GroupDm);
+            }
+            st.guild_channel_info.clear();
+            for g in &self.guilds {
+                for ch in &g.channels {
+                    st.guild_channel_info
+                        .insert(ch.id.clone(), (g.name.clone(), ch.name.clone()));
+                }
+            }
+        }
+    }
+
+    fn open_channel_by_id(&mut self, channel_id: &str) {
+        if let Some(dm) = self.dms.iter().find(|d| d.id == channel_id).cloned() {
+            self.selected_view = SelectedView::Dms;
+            self.select_channel(&dm);
+            return;
+        }
+        for (idx, g) in self.guilds.iter().enumerate() {
+            if let Some(ch) = g.channels.iter().find(|c| c.id == channel_id).cloned() {
+                self.selected_view = SelectedView::Guild(idx);
+                self.select_channel(&ch);
+                return;
+            }
+        }
+    }
+
     fn connect_gateway(&mut self) {
         if let Some(old) = self.gw.take() {
             old.try_send(GatewayCommand::Shutdown);
@@ -439,11 +641,27 @@ impl PotacordApp {
         if token.is_empty() {
             return;
         }
+        let (raw_tx, mut raw_rx) = mpsc::channel::<GatewayEvent>(256);
+        let ui_gw_tx = self.gw_tx.clone();
+        let notify_shared = Arc::clone(&self.notify_shared);
+        let notifier = self.tray_notifier.clone();
+        let ctx_wake = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            while let Some(ev) = raw_rx.recv().await {
+                if let GatewayEvent::MessageCreate(ref msg) = ev {
+                    maybe_dispatch_notification(&notify_shared, &notifier, msg);
+                }
+                if ui_gw_tx.send(ev).await.is_err() {
+                    break;
+                }
+                ctx_wake.request_repaint();
+            }
+        });
         let _guard = self.rt.enter();
         self.gw = Some(spawn_gateway(
             token,
             self.cfg.desktop_user_agent.clone(),
-            self.gw_tx.clone(),
+            raw_tx,
         ));
     }
 
@@ -564,6 +782,9 @@ impl PotacordApp {
         self.active_guild_id = ch.guild_id.clone();
         self.active_is_dm = ch.kind.is_dm();
         self.voice_stage_open = false;
+        self.unread_channels.remove(&ch.id);
+        self.mention_channels.remove(&ch.id);
+        self.sync_notify_shared();
 
         let token = self.cfg.token.clone();
         let cid = ch.id.clone();
@@ -978,6 +1199,21 @@ impl PotacordApp {
             match ev {
                 TrayEvent::Restore => {
                     self.hidden_in_tray = false;
+                    self.window_focused = true;
+                    if !self.voice_stage_open && !self.active_channel_id.is_empty() {
+                        self.unread_channels.remove(&self.active_channel_id);
+                        self.mention_channels.remove(&self.active_channel_id);
+                    }
+                    self.sync_notify_shared();
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayEvent::OpenChannel(cid) => {
+                    self.hidden_in_tray = false;
+                    self.window_focused = true;
+                    self.open_channel_by_id(&cid);
+                    self.sync_notify_shared();
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -1062,6 +1298,7 @@ impl PotacordApp {
                             self.select_channel(&first_dm);
                         }
                     }
+                    self.sync_notify_shared();
                     let token = self.cfg.token.clone();
                     let rest = self.rest.clone();
                     let tx = self.ui_tx.clone();
@@ -1072,6 +1309,32 @@ impl PotacordApp {
                     });
                 }
                 GatewayEvent::MessageCreate(msg) => {
+                    let from_other =
+                        !self.self_user.id.is_empty() && msg.author_id != self.self_user.id;
+                    let is_dm = msg.guild_id.is_empty()
+                        || self.dms.iter().any(|d| d.id == msg.channel_id);
+                    if from_other {
+                        let viewing_focused = !self.hidden_in_tray
+                            && self.window_focused
+                            && !self.voice_stage_open
+                            && self.active_channel_id == msg.channel_id;
+                        if !viewing_focused {
+                            *self
+                                .unread_channels
+                                .entry(msg.channel_id.clone())
+                                .or_insert(0) += 1;
+                            if is_dm || msg.mentions_user(&self.self_user.id) {
+                                *self
+                                    .mention_channels
+                                    .entry(msg.channel_id.clone())
+                                    .or_insert(0) += 1;
+                            }
+                        }
+                        if let Some(dm) = self.dms.iter_mut().find(|d| d.id == msg.channel_id) {
+                            dm.last_message_id = msg.id.clone();
+                            sort_dm_channels_desc(&mut self.dms);
+                        }
+                    }
                     let entry = self.messages.entry(msg.channel_id.clone()).or_default();
                     if !entry.iter().any(|m| m.id == msg.id) {
                         entry.push(msg);
@@ -1288,9 +1551,11 @@ impl PotacordApp {
                     if let Some(g) = self.guilds.iter_mut().find(|g| g.id == guild_id) {
                         g.channels = channels;
                     }
+                    self.sync_notify_shared();
                 }
                 UiAsyncEvent::DmsLoaded(dms) => {
                     self.dms = dms;
+                    self.sync_notify_shared();
                 }
                 UiAsyncEvent::ImageLoaded {
                     url,
@@ -1572,7 +1837,19 @@ impl eframe::App for PotacordApp {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 self.hidden_in_tray = true;
+                self.window_focused = false;
+                self.sync_notify_shared();
             }
+        }
+
+        let focused_now = ctx.input(|i| i.focused);
+        if focused_now != self.window_focused {
+            self.window_focused = focused_now;
+            if focused_now && !self.hidden_in_tray && !self.voice_stage_open && !self.active_channel_id.is_empty() {
+                self.unread_channels.remove(&self.active_channel_id);
+                self.mention_channels.remove(&self.active_channel_id);
+            }
+            self.sync_notify_shared();
         }
 
         // Handle dropped files anywhere on the window.
@@ -1725,13 +2002,24 @@ impl eframe::App for PotacordApp {
             .show(ctx, |ui| {
                 ScrollArea::vertical().show(ui, |ui| {
                     ui.vertical_centered(|ui| {
+                        let dm_mentions: u32 = self
+                            .dms
+                            .iter()
+                            .filter_map(|d| self.mention_channels.get(&d.id))
+                            .sum();
+                        let dm_has_unread = self
+                            .dms
+                            .iter()
+                            .any(|d| self.unread_channels.get(&d.id).copied().unwrap_or(0) > 0);
                         let dm_sel = self.selected_view == SelectedView::Dms;
                         let dm_btn =
                             egui::Button::new(RichText::new("DM").strong().color(pal.text))
                                 .min_size(Vec2::new(48.0, 48.0))
                                 .corner_radius(CornerRadius::same(if dm_sel { 12 } else { 24 }))
                                 .fill(if dm_sel { pal.accent } else { pal.card });
-                        if ui.add(dm_btn).clicked() {
+                        let dm_resp = ui.add(dm_btn);
+                        draw_rail_badge(ui, dm_resp.rect, dm_mentions, dm_has_unread, &pal);
+                        if dm_resp.clicked() {
                             self.selected_view = SelectedView::Dms;
                         }
                         ui.add_space(6.0);
@@ -1740,6 +2028,14 @@ impl eframe::App for PotacordApp {
 
                         for idx in 0..self.guilds.len() {
                             let is_sel = self.selected_view == SelectedView::Guild(idx);
+                            let g_mentions: u32 = self.guilds[idx]
+                                .channels
+                                .iter()
+                                .filter_map(|c| self.mention_channels.get(&c.id))
+                                .sum();
+                            let g_has_unread = self.guilds[idx].channels.iter().any(|c| {
+                                self.unread_channels.get(&c.id).copied().unwrap_or(0) > 0
+                            });
                             let initials: String = self.guilds[idx]
                                 .name
                                 .split_whitespace()
@@ -1756,7 +2052,9 @@ impl eframe::App for PotacordApp {
                                     .min_size(Vec2::new(48.0, 48.0))
                                     .corner_radius(CornerRadius::same(if is_sel { 12 } else { 24 }))
                                     .fill(if is_sel { pal.accent } else { pal.card });
-                            if ui.add(btn).on_hover_text(&self.guilds[idx].name).clicked() {
+                            let resp = ui.add(btn).on_hover_text(&self.guilds[idx].name);
+                            draw_rail_badge(ui, resp.rect, g_mentions, g_has_unread, &pal);
+                            if resp.clicked() {
                                 self.selected_view = SelectedView::Guild(idx);
                                 if self.guilds[idx].channels.is_empty() {
                                     let gid = self.guilds[idx].id.clone();
@@ -1812,25 +2110,42 @@ impl eframe::App for PotacordApp {
                                 for dm in &self.dms {
                                     let sel =
                                         dm.id == self.active_channel_id && !self.voice_stage_open;
+                                    let unread =
+                                        self.unread_channels.get(&dm.id).copied().unwrap_or(0);
+                                    let mentions =
+                                        self.mention_channels.get(&dm.id).copied().unwrap_or(0);
                                     let badge = if dm.kind == ChannelKind::GroupDm {
                                         "👥 "
                                     } else {
                                         "@ "
                                     };
-                                    let text = format!("{badge}{}", dm.name);
-                                    if ui
-                                        .selectable_label(
-                                            sel,
-                                            RichText::new(text).color(if sel {
-                                                pal.text
-                                            } else {
-                                                pal.muted
-                                            }),
-                                        )
-                                        .clicked()
-                                    {
-                                        clicked_ch = Some(dm.clone());
+                                    let mut rt = RichText::new(format!("{badge}{}", dm.name))
+                                        .color(if sel || unread > 0 {
+                                            pal.text
+                                        } else {
+                                            pal.muted
+                                        });
+                                    if unread > 0 {
+                                        rt = rt.strong();
                                     }
+                                    ui.horizontal(|ui| {
+                                        if ui.selectable_label(sel, rt).clicked() {
+                                            clicked_ch = Some(dm.clone());
+                                        }
+                                        if mentions > 0 {
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    pill(
+                                                        ui,
+                                                        &mentions.min(99).to_string(),
+                                                        Color32::WHITE,
+                                                        pal.red,
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    });
                                 }
                             }
                             SelectedView::Guild(i) => {
@@ -1848,20 +2163,43 @@ impl eframe::App for PotacordApp {
                                             ChannelKind::Text => {
                                                 let sel = ch.id == self.active_channel_id
                                                     && !self.voice_stage_open;
-                                                if ui
-                                                    .selectable_label(
-                                                        sel,
-                                                        RichText::new(format!("# {}", ch.name))
-                                                            .color(if sel {
-                                                                pal.text
-                                                            } else {
-                                                                pal.muted
-                                                            }),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    clicked_ch = Some(ch.clone());
+                                                let unread = self
+                                                    .unread_channels
+                                                    .get(&ch.id)
+                                                    .copied()
+                                                    .unwrap_or(0);
+                                                let mentions = self
+                                                    .mention_channels
+                                                    .get(&ch.id)
+                                                    .copied()
+                                                    .unwrap_or(0);
+                                                let mut rt = RichText::new(format!("# {}", ch.name))
+                                                    .color(if sel || unread > 0 {
+                                                        pal.text
+                                                    } else {
+                                                        pal.muted
+                                                    });
+                                                if unread > 0 {
+                                                    rt = rt.strong();
                                                 }
+                                                ui.horizontal(|ui| {
+                                                    if ui.selectable_label(sel, rt).clicked() {
+                                                        clicked_ch = Some(ch.clone());
+                                                    }
+                                                    if mentions > 0 {
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                pill(
+                                                                    ui,
+                                                                    &mentions.min(99).to_string(),
+                                                                    Color32::WHITE,
+                                                                    pal.red,
+                                                                );
+                                                            },
+                                                        );
+                                                    }
+                                                });
                                             }
                                             ChannelKind::Voice => {
                                                 let in_vc = ch.id == self.active_voice_channel_id;
@@ -2892,12 +3230,18 @@ impl PotacordApp {
         })
         .open(&mut open)
         .resizable(false)
-        .default_width(480.0)
+        .default_width(500.0)
         .show(ctx, |ui| {
+          ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+            let mut notif_changed = false;
             ui.horizontal(|ui| {
                 ui.label(if es { "Idioma:" } else { "Language:" });
-                ui.selectable_value(&mut self.cfg.language, Language::Es, "Español");
-                ui.selectable_value(&mut self.cfg.language, Language::En, "English");
+                notif_changed |= ui
+                    .selectable_value(&mut self.cfg.language, Language::Es, "Español")
+                    .clicked();
+                notif_changed |= ui
+                    .selectable_value(&mut self.cfg.language, Language::En, "English")
+                    .clicked();
             });
             ui.horizontal(|ui| {
                 ui.label(if es { "Tema:" } else { "Theme:" });
@@ -2913,6 +3257,92 @@ impl PotacordApp {
                     "Minimize to tray on close (keep calls in background)"
                 },
             );
+            ui.separator();
+
+            ui.label(
+                RichText::new(if es {
+                    "Notificaciones"
+                } else {
+                    "Notifications"
+                })
+                .strong()
+                .color(pal.text),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if es { "Avisar en:" } else { "Notify for:" });
+                for mode in NotificationMode::ALL {
+                    if ui
+                        .selectable_value(
+                            &mut self.cfg.notifications.mode,
+                            mode,
+                            mode.label(es),
+                        )
+                        .clicked()
+                    {
+                        notif_changed = true;
+                    }
+                }
+            });
+            notif_changed |= ui
+                .checkbox(
+                    &mut self.cfg.notifications.desktop_popups,
+                    if es {
+                        "Notificaciones de Windows (globo / toast con ícono)"
+                    } else {
+                        "Windows desktop notifications (toast with icon)"
+                    },
+                )
+                .changed();
+            notif_changed |= ui
+                .checkbox(
+                    &mut self.cfg.notifications.play_sound,
+                    if es {
+                        "Sonido de notificación"
+                    } else {
+                        "Notification sound"
+                    },
+                )
+                .changed();
+            notif_changed |= ui
+                .checkbox(
+                    &mut self.cfg.notifications.notify_when_focused,
+                    if es {
+                        "Notificar aunque la ventana y el canal estén activos"
+                    } else {
+                        "Notify even when the active channel is focused"
+                    },
+                )
+                .changed();
+            if ui
+                .button(if es {
+                    "Probar notificación"
+                } else {
+                    "Test notification"
+                })
+                .clicked()
+            {
+                let (t, b) = if es {
+                    (
+                        "Potacord — Prueba",
+                        "Las notificaciones y el sonido funcionan correctamente.",
+                    )
+                } else {
+                    (
+                        "Potacord — Test",
+                        "Desktop notifications and sound are working.",
+                    )
+                };
+                self.tray_notifier.show_notification(
+                    t,
+                    b,
+                    &self.active_channel_id,
+                    true,
+                    self.cfg.notifications.play_sound,
+                );
+            }
+            if notif_changed {
+                self.sync_notify_shared();
+            }
             ui.separator();
 
             egui::ComboBox::from_label(if es {
@@ -3103,6 +3533,7 @@ impl PotacordApp {
                 .to_string();
                 self.banner_is_error = false;
             }
+          });
         });
         self.show_settings_modal = open;
     }
@@ -3296,6 +3727,37 @@ impl PotacordApp {
             self.stop_qr_flow();
         }
         self.show_login_modal = open;
+    }
+}
+
+fn draw_rail_badge(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    mentions: u32,
+    has_unread: bool,
+    pal: &theme::Palette,
+) {
+    let painter = ui.painter();
+    if mentions > 0 {
+        let label = if mentions > 99 {
+            "99+".to_string()
+        } else {
+            mentions.to_string()
+        };
+        let center = egui::pos2(rect.right() - 6.0, rect.bottom() - 6.0);
+        let radius = if label.len() > 2 { 10.0 } else { 8.5 };
+        painter.circle_filled(center, radius + 1.5, pal.rail);
+        painter.circle_filled(center, radius, pal.red);
+        painter.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(10.0),
+            Color32::WHITE,
+        );
+    } else if has_unread {
+        let center = egui::pos2(rect.left() - 4.0, rect.center().y);
+        painter.circle_filled(center, 3.5, pal.text);
     }
 }
 

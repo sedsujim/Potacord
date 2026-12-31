@@ -265,7 +265,10 @@ pub struct Message {
     pub attachments: Vec<Attachment>,
     pub embeds: Vec<MessageEmbed>,
     pub reply_author: Option<String>,
+    pub reply_author_id: Option<String>,
     pub reply_preview: Option<String>,
+    pub mention_everyone: bool,
+    pub mention_user_ids: Vec<String>,
 }
 
 impl Message {
@@ -277,6 +280,24 @@ impl Message {
             "https://cdn.discordapp.com/avatars/{}/{}.png?size={size}",
             self.author_id, self.author_avatar
         ))
+    }
+
+    pub fn mentions_user(&self, user_id: &str) -> bool {
+        if user_id.is_empty() {
+            return false;
+        }
+        if self.mention_everyone {
+            return true;
+        }
+        if self.reply_author_id.as_deref() == Some(user_id) {
+            return true;
+        }
+        if self.mention_user_ids.iter().any(|id| id == user_id) {
+            return true;
+        }
+        let plain = format!("<@{user_id}>");
+        let nick = format!("<@!{user_id}>");
+        self.content.contains(&plain) || self.content.contains(&nick)
     }
 }
 
