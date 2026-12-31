@@ -641,6 +641,26 @@ fn parse_gif_list(v: &Value) -> Vec<GifItem> {
     out
 }
 
+pub fn is_direct_media_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return false;
+    }
+    if trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let path = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    path.ends_with(".gif")
+        || path.ends_with(".png")
+        || path.ends_with(".jpg")
+        || path.ends_with(".jpeg")
+        || path.ends_with(".webp")
+}
+
 pub fn str_field(v: &Value, key: &str) -> String {
     v.get(key)
         .and_then(Value::as_str)
@@ -691,8 +711,22 @@ pub fn parse_message_value(item: &Value, default_guild_id: &str) -> Message {
         for emb in arr {
             let img = emb.get("image").unwrap_or(&Value::Null);
             let th = emb.get("thumbnail").unwrap_or(&Value::Null);
-            let img_url = str_field(img, "url");
-            let th_url = str_field(th, "url");
+            let raw_img_url = str_field(img, "url");
+            let raw_img_proxy = str_field(img, "proxy_url");
+            let raw_th_url = str_field(th, "url");
+            let raw_th_proxy = str_field(th, "proxy_url");
+
+            let img_url = if !raw_img_url.is_empty() {
+                raw_img_url
+            } else {
+                raw_img_proxy
+            };
+            let th_url = if !raw_th_url.is_empty() {
+                raw_th_url
+            } else {
+                raw_th_proxy
+            };
+
             let w = img
                 .get("width")
                 .or_else(|| th.get("width"))
@@ -798,5 +832,11 @@ mod tests {
         let gifs = parse_gif_list(&gifs_json);
         assert_eq!(gifs.len(), 1);
         assert_eq!(gifs[0].preview_url, "https://media.tenor.com/cat.gif");
+
+        assert!(is_direct_media_url(
+            "https://cdn.discordapp.com/attachments/1485322649109270581/1550511731678388234/rdr1-john-marston.gif?ex=123&is=456"
+        ));
+        assert!(!is_direct_media_url("https://klipy.com/gifs/fuegos-artificiales-feliz-ano-nuevo"));
+        assert!(!is_direct_media_url("look at https://example.com/a.gif"));
     }
 }

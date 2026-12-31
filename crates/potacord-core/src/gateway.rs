@@ -43,6 +43,11 @@ pub enum GatewayEvent {
     Status(ConnectionStatus),
     Ready(ReadySnapshot),
     MessageCreate(Message),
+    MessageUpdate(Message),
+    MessageDelete {
+        channel_id: String,
+        message_id: String,
+    },
     VoiceStateUpdate {
         peer: VoicePeer,
         session_id: String,
@@ -375,6 +380,24 @@ async fn handle_dispatch(
         "MESSAGE_CREATE" => {
             let msg = parse_message_value(d, "");
             let _ = event_tx.send(GatewayEvent::MessageCreate(msg)).await;
+        }
+        "MESSAGE_UPDATE" => {
+            let msg = parse_message_value(d, "");
+            if !msg.channel_id.is_empty() && !msg.id.is_empty() {
+                let _ = event_tx.send(GatewayEvent::MessageUpdate(msg)).await;
+            }
+        }
+        "MESSAGE_DELETE" => {
+            let channel_id = str_field(d, "channel_id");
+            let message_id = str_field(d, "id");
+            if !channel_id.is_empty() && !message_id.is_empty() {
+                let _ = event_tx
+                    .send(GatewayEvent::MessageDelete {
+                        channel_id,
+                        message_id,
+                    })
+                    .await;
+            }
         }
         "VOICE_STATE_UPDATE" => {
             let uid = str_field(d, "user_id");

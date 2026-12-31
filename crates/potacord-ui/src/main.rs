@@ -15,7 +15,8 @@ use potacord_core::{
     AppConfig, Channel, ChannelKind, ConnectionStatus, CustomEmoji, DirectLoginResult, DiscordRest,
     GatewayCommand, GatewayEvent, GatewayHandle, GifItem, GoLivePreset, Guild, Language,
     LiveStreamInfo, Message, MetricsSampler, QrAuthEvent, QrAuthHandle, RuntimeMetrics, UiTheme,
-    UserSelf, VoicePeer, VoiceProfile, VoiceStatus, spawn_discord_qr_auth, spawn_wifi_qr_auth,
+    UserSelf, VoicePeer, VoiceProfile, VoiceStatus, is_direct_media_url, spawn_discord_qr_auth,
+    spawn_wifi_qr_auth,
 };
 use potacord_video::{
     EncoderBackend, StreamConnectParams, StreamEvent, StreamHandle, spawn_stream_engine,
@@ -70,6 +71,10 @@ enum UiAsyncEvent {
         height: usize,
         rgba: Vec<u8>,
     },
+    GifAnimLoaded {
+        url: String,
+        frames: Vec<(usize, usize, Vec<u8>, u64)>,
+    },
     ImageFailed {
         url: String,
     },
@@ -80,6 +85,27 @@ enum UiAsyncEvent {
         text: String,
         is_error: bool,
     },
+}
+
+struct AnimatedGif {
+    frames: Vec<(TextureHandle, u64)>,
+    total_ms: u64,
+}
+
+impl AnimatedGif {
+    fn current_texture(&self, now_ms: u64) -> &TextureHandle {
+        if self.frames.len() <= 1 || self.total_ms == 0 {
+            return &self.frames[0].0;
+        }
+        let mut t = now_ms % self.total_ms;
+        for (tex, delay) in &self.frames {
+            if t < *delay {
+                return tex;
+            }
+            t -= *delay;
+        }
+        &self.frames[0].0
+    }
 }
 
 struct PendingVoiceServer {
@@ -230,8 +256,11 @@ struct PotacordApp {
 
     // Bounded LRU texture cache (low RAM!)
     tex_cache: LruCache<String, TextureHandle>,
+    gif_cache: LruCache<String, AnimatedGif>,
     tex_inflight: HashSet<String>,
     logo_tex: Option<TextureHandle>,
+    has_visible_anim_gif: bool,
+    tz_offset_minutes: i32,
 
     // Live RAM & CPU metrics
     metrics_sampler: MetricsSampler,
@@ -348,8 +377,11 @@ impl PotacordApp {
             banner_text: String::new(),
             banner_is_error: false,
             tex_cache: LruCache::new(NonZeroUsize::new(128).unwrap()),
+            gif_cache: LruCache::new(NonZeroUsize::new(24).unwrap()),
             tex_inflight: HashSet::new(),
             logo_tex,
+            has_visible_anim_gif: false,
+            tz_offset_minutes: local_tz_offset_minutes(),
             metrics_sampler: MetricsSampler::new(),
             metrics: RuntimeMetrics::default(),
         };
@@ -430,7 +462,11 @@ impl PotacordApp {
     }
 
     fn request_texture(&mut self, url: &str) {
-        if url.is_empty() || self.tex_cache.contains(url) || self.tex_inflight.contains(url) {
+        if url.is_empty()
+            || self.tex_cache.contains(url)
+            || self.gif_cache.contains(url)
+            || self.tex_inflight.contains(url)
+        {
             return;
         }
         self.tex_inflight.insert(url.to_string());
@@ -444,8 +480,51 @@ impl PotacordApp {
                 let _ = tx.send(UiAsyncEvent::ImageFailed { url: url_owned }).await;
                 return;
             };
-            let ok = if let Ok(bytes) = rest.fetch_bytes(&url_owned, 4 * 1024 * 1024).await {
-                if let Ok(img) = image::load_from_memory(&bytes) {
+            let ok = if let Ok(bytes) = rest.fetch_bytes(&url_owned, 6 * 1024 * 1024).await {
+                if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+                    if let Some(frames) = decode_gif_frames(&bytes, 36, 320) {
+                        if frames.len() > 1 {
+                            let _ = tx
+                                .send(UiAsyncEvent::GifAnimLoaded {
+                                    url: url_owned.clone(),
+                                    frames,
+                                })
+                                .await;
+                            true
+                        } else if let Some((w, h, rgba, _)) = frames.into_iter().next() {
+                            let _ = tx
+                                .send(UiAsyncEvent::ImageLoaded {
+                                    url: url_owned.clone(),
+                                    width: w,
+                                    height: h,
+                                    rgba,
+                                })
+                                .await;
+                            true
+                        } else {
+                            false
+                        }
+                    } else if let Ok(img) = image::load_from_memory(&bytes) {
+                        let thumb = if img.width() > 512 || img.height() > 512 {
+                            img.thumbnail(512, 512)
+                        } else {
+                            img
+                        };
+                        let rgba = thumb.to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        let _ = tx
+                            .send(UiAsyncEvent::ImageLoaded {
+                                url: url_owned.clone(),
+                                width: w as usize,
+                                height: h as usize,
+                                rgba: rgba.into_raw(),
+                            })
+                            .await;
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Ok(img) = image::load_from_memory(&bytes) {
                     let thumb = if img.width() > 512 || img.height() > 512 {
                         img.thumbnail(512, 512)
                     } else {
@@ -1002,6 +1081,30 @@ impl PotacordApp {
                         }
                     }
                 }
+                GatewayEvent::MessageUpdate(upd) => {
+                    if let Some(entry) = self.messages.get_mut(&upd.channel_id) {
+                        if let Some(existing) = entry.iter_mut().find(|m| m.id == upd.id) {
+                            // Discord often sends partial MESSAGE_UPDATE packets containing only embeds/attachments.
+                            if !upd.content.is_empty() {
+                                existing.content = upd.content;
+                            }
+                            if !upd.embeds.is_empty() {
+                                existing.embeds = upd.embeds;
+                            }
+                            if !upd.attachments.is_empty() {
+                                existing.attachments = upd.attachments;
+                            }
+                        }
+                    }
+                }
+                GatewayEvent::MessageDelete {
+                    channel_id,
+                    message_id,
+                } => {
+                    if let Some(entry) = self.messages.get_mut(&channel_id) {
+                        entry.retain(|m| m.id != message_id);
+                    }
+                }
                 GatewayEvent::VoiceStateUpdate {
                     peer,
                     session_id,
@@ -1200,6 +1303,27 @@ impl PotacordApp {
                     let tex = ctx.load_texture(&url, img, TextureOptions::LINEAR);
                     self.tex_cache.put(url, tex);
                 }
+                UiAsyncEvent::GifAnimLoaded { url, frames } => {
+                    self.tex_inflight.remove(&url);
+                    let mut tex_frames = Vec::with_capacity(frames.len());
+                    let mut total_ms = 0u64;
+                    for (idx, (w, h, rgba, delay)) in frames.into_iter().enumerate() {
+                        let img = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                        let key = format!("{url}#{idx}");
+                        let tex = ctx.load_texture(&key, img, TextureOptions::LINEAR);
+                        tex_frames.push((tex, delay));
+                        total_ms += delay;
+                    }
+                    if !tex_frames.is_empty() {
+                        self.gif_cache.put(
+                            url,
+                            AnimatedGif {
+                                frames: tex_frames,
+                                total_ms,
+                            },
+                        );
+                    }
+                }
                 UiAsyncEvent::ImageFailed { url } => {
                     self.tex_inflight.remove(&url);
                 }
@@ -1295,6 +1419,105 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn decode_gif_frames(
+    bytes: &[u8],
+    max_frames: usize,
+    max_dim: u32,
+) -> Option<Vec<(usize, usize, Vec<u8>, u64)>> {
+    use image::AnimationDecoder;
+    use image::codecs::gif::GifDecoder;
+    let decoder = GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let raw_frames = decoder.into_frames().collect_frames().ok()?;
+    if raw_frames.is_empty() {
+        return None;
+    }
+    let total = raw_frames.len();
+    let step = if total > max_frames {
+        (total as f32 / max_frames as f32).ceil() as usize
+    } else {
+        1
+    };
+    let mut out = Vec::with_capacity(total.min(max_frames));
+    for frame in raw_frames.into_iter().step_by(step).take(max_frames) {
+        let (num, den) = frame.delay().numer_denom_ms();
+        let delay = if den == 0 {
+            100u64
+        } else {
+            ((num as u64) / (den as u64)).clamp(50, 1000)
+        } * (step as u64);
+        let buf = frame.into_buffer();
+        let (w, h) = buf.dimensions();
+        let (tw, th, rgba) = if w > max_dim || h > max_dim {
+            let scaled = image::DynamicImage::ImageRgba8(buf).thumbnail(max_dim, max_dim).to_rgba8();
+            let (nw, nh) = scaled.dimensions();
+            (nw as usize, nh as usize, scaled.into_raw())
+        } else {
+            (w as usize, h as usize, buf.into_raw())
+        };
+        out.push((tw, th, rgba, delay.clamp(50, 1500)));
+    }
+    Some(out)
+}
+
+#[cfg(windows)]
+fn local_tz_offset_minutes() -> i32 {
+    #[repr(C)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        ms: u16,
+    }
+    #[repr(C)]
+    struct TimeZoneInformation {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: SystemTime,
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: SystemTime,
+        daylight_bias: i32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTimeZoneInformation(lp_tzi: *mut TimeZoneInformation) -> u32;
+    }
+    unsafe {
+        let mut tzi = std::mem::zeroed::<TimeZoneInformation>();
+        let id = GetTimeZoneInformation(&mut tzi);
+        let extra = if id == 2 {
+            tzi.daylight_bias
+        } else {
+            tzi.standard_bias
+        };
+        // Windows bias is UTC - local in minutes, so local = UTC - (bias + extra).
+        -(tzi.bias + extra)
+    }
+}
+
+#[cfg(not(windows))]
+fn local_tz_offset_minutes() -> i32 {
+    0
+}
+
+fn format_local_hhmm(iso_ts: &str, tz_offset_min: i32) -> String {
+    if iso_ts.len() < 16 {
+        return String::new();
+    }
+    let Ok(hh) = iso_ts[11..13].parse::<i32>() else {
+        return iso_ts[11..16].to_string();
+    };
+    let Ok(mm) = iso_ts[14..16].parse::<i32>() else {
+        return iso_ts[11..16].to_string();
+    };
+    let total = (hh * 60 + mm + tz_offset_min).rem_euclid(24 * 60);
+    format!("{:02}:{:02}", total / 60, total % 60)
+}
+
 /// Parses inline custom Discord emojis `<:name:id>` and `<a:name:id>`.
 enum TextSpan {
     Text(String),
@@ -1388,9 +1611,13 @@ impl eframe::App for PotacordApp {
         }
 
         self.metrics = self.metrics_sampler.poll();
+        let prev_anim = self.has_visible_anim_gif;
+        self.has_visible_anim_gif = false;
 
         if self.watching_stream {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        } else if prev_anim {
+            ctx.request_repaint_after(std::time::Duration::from_millis(66));
         } else if self.show_login_modal {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         } else if self.voice_status == VoiceStatus::Connected || dirty {
@@ -1841,6 +2068,9 @@ impl PotacordApp {
 
         let msgs = self.messages.get(&cid).cloned().unwrap_or_default();
         let mut urls_to_fetch = Vec::new();
+        let now_t = now_ms();
+        let tz_min = self.tz_offset_minutes;
+        let mut drew_anim = false;
         let attach_bar_h = if self.pending_attachments.is_empty() {
             0.0
         } else {
@@ -1882,15 +2112,34 @@ impl PotacordApp {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&m.author_name).strong().color(pal.text));
-                                if m.timestamp.len() >= 16 {
-                                    ui.label(
-                                        RichText::new(&m.timestamp[11..16])
-                                            .small()
-                                            .color(pal.muted),
-                                    );
+                                let hhmm = format_local_hhmm(&m.timestamp, tz_min);
+                                if !hhmm.is_empty() {
+                                    ui.label(RichText::new(hhmm).small().color(pal.muted));
                                 }
                             });
-                            if !m.content.is_empty() {
+
+                            let trimmed = m.content.trim();
+                            let direct_url = if is_direct_media_url(trimmed) {
+                                Some(trimmed)
+                            } else {
+                                None
+                            };
+                            let matches_embed_url = !trimmed.is_empty()
+                                && m.embeds.iter().any(|e| {
+                                    e.url == trimmed
+                                        || e.image_url == trimmed
+                                        || e.thumbnail_url == trimmed
+                                });
+                            let direct_already_in_media = direct_url.is_some_and(|u| {
+                                m.attachments.iter().any(|a| a.url == u)
+                                    || m.embeds.iter().any(|e| e.best_image_url() == Some(u))
+                            });
+                            let hide_raw_url = matches_embed_url
+                                || direct_url.is_some_and(|u| {
+                                    self.gif_cache.contains(u) || self.tex_cache.contains(u)
+                                });
+
+                            if !m.content.is_empty() && !hide_raw_url {
                                 let spans = parse_inline_emojis(&m.content);
                                 let has_custom =
                                     spans.iter().any(|s| matches!(s, TextSpan::Emoji { .. }));
@@ -1908,7 +2157,11 @@ impl PotacordApp {
                                                     let url = format!(
                                                         "https://cdn.discordapp.com/emojis/{id}.{ext}?size=48"
                                                     );
-                                                    if let Some(tex) = self.tex_cache.get(&url) {
+                                                    if let Some(gif) = self.gif_cache.get(&url) {
+                                                        let tex = gif.current_texture(now_t);
+                                                        ui.image((tex.id(), Vec2::new(22.0, 22.0)));
+                                                        drew_anim = true;
+                                                    } else if let Some(tex) = self.tex_cache.get(&url) {
                                                         ui.image((tex.id(), Vec2::new(22.0, 22.0)));
                                                     } else {
                                                         urls_to_fetch.push(url);
@@ -1924,9 +2177,40 @@ impl PotacordApp {
                                     });
                                 }
                             }
+
+                            if let Some(u) = direct_url {
+                                if !direct_already_in_media {
+                                    if let Some(gif) = self.gif_cache.get(u) {
+                                        let tex = gif.current_texture(now_t);
+                                        let sz = tex.size_vec2();
+                                        let scale = (360.0 / sz.x.max(1.0))
+                                            .min(240.0 / sz.y.max(1.0))
+                                            .min(1.0);
+                                        ui.image((tex.id(), sz * scale));
+                                        drew_anim = true;
+                                    } else if let Some(tex) = self.tex_cache.get(u) {
+                                        let sz = tex.size_vec2();
+                                        let scale = (360.0 / sz.x.max(1.0))
+                                            .min(240.0 / sz.y.max(1.0))
+                                            .min(1.0);
+                                        ui.image((tex.id(), sz * scale));
+                                    } else {
+                                        urls_to_fetch.push(u.to_string());
+                                    }
+                                }
+                            }
+
                             for att in &m.attachments {
                                 if att.is_image() {
-                                    if let Some(tex) = self.tex_cache.get(&att.url) {
+                                    if let Some(gif) = self.gif_cache.get(&att.url) {
+                                        let tex = gif.current_texture(now_t);
+                                        let sz = tex.size_vec2();
+                                        let scale = (360.0 / sz.x.max(1.0))
+                                            .min(240.0 / sz.y.max(1.0))
+                                            .min(1.0);
+                                        ui.image((tex.id(), sz * scale));
+                                        drew_anim = true;
+                                    } else if let Some(tex) = self.tex_cache.get(&att.url) {
                                         let sz = tex.size_vec2();
                                         let scale = (360.0 / sz.x.max(1.0))
                                             .min(240.0 / sz.y.max(1.0))
@@ -1950,7 +2234,15 @@ impl PotacordApp {
                             }
                             for emb in &m.embeds {
                                 if let Some(img_url) = emb.best_image_url() {
-                                    if let Some(tex) = self.tex_cache.get(img_url) {
+                                    if let Some(gif) = self.gif_cache.get(img_url) {
+                                        let tex = gif.current_texture(now_t);
+                                        let sz = tex.size_vec2();
+                                        let scale = (320.0 / sz.x.max(1.0))
+                                            .min(220.0 / sz.y.max(1.0))
+                                            .min(1.0);
+                                        ui.image((tex.id(), sz * scale));
+                                        drew_anim = true;
+                                    } else if let Some(tex) = self.tex_cache.get(img_url) {
                                         let sz = tex.size_vec2();
                                         let scale = (320.0 / sz.x.max(1.0))
                                             .min(220.0 / sz.y.max(1.0))
@@ -1971,6 +2263,9 @@ impl PotacordApp {
                     ui.add_space(6.0);
                 }
             });
+        if drew_anim {
+            self.has_visible_anim_gif = true;
+        }
         for u in urls_to_fetch {
             self.request_texture(&u);
         }
@@ -2527,10 +2822,18 @@ impl PotacordApp {
                 if self.gif_loading {
                     ui.label(RichText::new(if es { "Cargando GIFs..." } else { "Loading GIFs..." }).color(pal.muted));
                 } else {
+                    let now_t = now_ms();
+                    let mut drew_anim = false;
                     ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             for g in &self.gif_results {
-                                if let Some(tex) = self.tex_cache.get(&g.preview_url) {
+                                let tex_opt = if let Some(gif) = self.gif_cache.get(&g.preview_url) {
+                                    drew_anim = true;
+                                    Some(gif.current_texture(now_t))
+                                } else {
+                                    self.tex_cache.get(&g.preview_url)
+                                };
+                                if let Some(tex) = tex_opt {
                                     let sz = tex.size_vec2();
                                     let scale = (180.0 / sz.x.max(1.0)).min(110.0 / sz.y.max(1.0));
                                     if ui
@@ -2560,6 +2863,9 @@ impl PotacordApp {
                             }
                         });
                     });
+                    if drew_anim {
+                        self.has_visible_anim_gif = true;
+                    }
                 }
             });
 

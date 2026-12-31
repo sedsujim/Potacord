@@ -165,7 +165,27 @@ pub struct MessageEmbed {
 
 impl MessageEmbed {
     pub fn best_image_url(&self) -> Option<&str> {
-        if !self.image_url.is_empty() {
+        let img_is_gif = crate::rest::is_direct_media_url(&self.image_url)
+            && self
+                .image_url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .ends_with(".gif");
+        let th_is_gif = crate::rest::is_direct_media_url(&self.thumbnail_url)
+            && self
+                .thumbnail_url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .ends_with(".gif");
+        if img_is_gif {
+            Some(&self.image_url)
+        } else if th_is_gif {
+            Some(&self.thumbnail_url)
+        } else if !self.image_url.is_empty() {
             Some(&self.image_url)
         } else if !self.thumbnail_url.is_empty() {
             Some(&self.thumbnail_url)

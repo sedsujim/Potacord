@@ -13,4 +13,4 @@ pub use gateway::{GatewayCommand, GatewayEvent, GatewayHandle};
 pub use metrics::MetricsSampler;
 pub use models::*;
 pub use qr_auth::{QrAuthEvent, QrAuthHandle, spawn_discord_qr_auth, spawn_wifi_qr_auth};
-pub use rest::{DirectLoginResult, DiscordRest};
+pub use rest::{DirectLoginResult, DiscordRest, is_direct_media_url};
