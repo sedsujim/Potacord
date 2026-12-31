@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/potacord-core",
+    "crates/potacord-voice",
+    "crates/potacord-video",
+    "crates/potacord-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["native-tls", "json", "gzip"] }
+tokio-tungstenite = { version = "0.26.2", features = ["native-tls"] }
+futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+thiserror = "2.0"
+base64 = "0.22"
+rand = "0.8"
+aes-gcm = "0.10.3"
+chacha20poly1305 = "0.10.1"
+davey = { version = "0.4.0", default-features = false }
+rusty-opus = "1.2.4"
+cpal = "0.15.3"
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+lru = "0.12"
+windows = { version = "0.58.0", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_Com",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Media_MediaFoundation",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"

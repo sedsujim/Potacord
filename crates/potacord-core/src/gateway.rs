@@ -1,0 +1,652 @@
+use crate::models::{
+    Channel, ChannelKind, ConnectionStatus, Guild, LiveStreamInfo, Message, ReadySnapshot,
+    UserProfile, UserSelf, VoicePeer, sort_dm_channels_desc,
+};
+use crate::rest::{parse_channel_value, parse_message_value, str_field};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message as WsMsg;
+use tracing::{info, warn};
+
+const GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
+
+#[derive(Debug, Clone)]
+pub enum GatewayCommand {
+    UpdateVoiceState {
+        guild_id: Option<String>,
+        channel_id: Option<String>,
+        self_mute: bool,
+        self_deaf: bool,
+    },
+    StreamCreate {
+        guild_id: Option<String>,
+        channel_id: String,
+    },
+    StreamDelete {
+        stream_key: String,
+    },
+    StreamWatch {
+        stream_key: String,
+    },
+    StreamSetPaused {
+        stream_key: String,
+        paused: bool,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone)]
+pub enum GatewayEvent {
+    Status(ConnectionStatus),
+    Ready(ReadySnapshot),
+    MessageCreate(Message),
+    VoiceStateUpdate {
+        peer: VoicePeer,
+        session_id: String,
+        is_self: bool,
+    },
+    VoiceServerUpdate {
+        guild_id: String,
+        channel_id: String,
+        token: String,
+        endpoint: String,
+    },
+    StreamCreate {
+        stream_key: String,
+        rtc_server_id: String,
+        region: String,
+    },
+    StreamServerUpdate {
+        stream_key: String,
+        token: String,
+        endpoint: String,
+    },
+    StreamDelete {
+        stream_key: String,
+    },
+    Error(String),
+}
+
+#[derive(Clone)]
+pub struct GatewayHandle {
+    tx: mpsc::Sender<GatewayCommand>,
+}
+
+impl GatewayHandle {
+    pub async fn send(&self, cmd: GatewayCommand) {
+        let _ = self.tx.send(cmd).await;
+    }
+
+    pub fn try_send(&self, cmd: GatewayCommand) {
+        let _ = self.tx.try_send(cmd);
+    }
+}
+
+pub fn spawn_gateway(
+    token: String,
+    user_agent: String,
+    event_tx: mpsc::Sender<GatewayEvent>,
+) -> GatewayHandle {
+    let (cmd_tx, cmd_rx) = mpsc::channel(64);
+    tokio::spawn(async move {
+        run_gateway_loop(token, user_agent, cmd_rx, event_tx).await;
+    });
+    GatewayHandle { tx: cmd_tx }
+}
+
+async fn run_gateway_loop(
+    token: String,
+    _user_agent: String,
+    mut cmd_rx: mpsc::Receiver<GatewayCommand>,
+    event_tx: mpsc::Sender<GatewayEvent>,
+) {
+    let mut session_id = String::new();
+    let mut resume_url = String::new();
+    let mut last_seq: Option<u64> = None;
+    let mut self_user_id = String::new();
+    let mut profiles: HashMap<String, UserProfile> = HashMap::new();
+    let mut backoff_s = 2u64;
+
+    loop {
+        let url = if !session_id.is_empty() && !resume_url.is_empty() {
+            let _ = event_tx
+                .send(GatewayEvent::Status(ConnectionStatus::Reconnecting))
+                .await;
+            format!("{resume_url}/?v=10&encoding=json")
+        } else {
+            let _ = event_tx
+                .send(GatewayEvent::Status(ConnectionStatus::Connecting))
+                .await;
+            GATEWAY_URL.to_string()
+        };
+
+        let conn = tokio_tungstenite::connect_async(&url).await;
+        let (ws, _) = match conn {
+            Ok(pair) => pair,
+            Err(e) => {
+                warn!("Gateway connect failed: {e}");
+                let _ = event_tx
+                    .send(GatewayEvent::Status(ConnectionStatus::Disconnected))
+                    .await;
+                let _ = event_tx
+                    .send(GatewayEvent::Error(format!("Gateway connect failed: {e}")))
+                    .await;
+                tokio::time::sleep(Duration::from_secs(backoff_s)).await;
+                backoff_s = (backoff_s * 2).min(30);
+                continue;
+            }
+        };
+
+        info!("Connected to Discord Gateway v10");
+        let _ = event_tx
+            .send(GatewayEvent::Status(ConnectionStatus::Connected))
+            .await;
+        backoff_s = 2;
+
+        let (mut sink, mut stream) = ws.split();
+        let mut hb_interval = tokio::time::interval(Duration::from_secs(41));
+        hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut hb_ready = false;
+        let mut should_resume = !session_id.is_empty() && last_seq.is_some();
+        let mut shutdown = false;
+
+        loop {
+            tokio::select! {
+                _ = hb_interval.tick(), if hb_ready => {
+                    let hb = json!({ "op": 1, "d": last_seq });
+                    if sink.send(WsMsg::Text(hb.to_string().into())).await.is_err() {
+                        break;
+                    }
+                }
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(GatewayCommand::Shutdown) | None => {
+                            shutdown = true;
+                            break;
+                        }
+                        Some(other) => {
+                            if let Some(payload) = encode_command(other) {
+                                if sink.send(WsMsg::Text(payload.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                incoming = stream.next() => {
+                    let Some(frame) = incoming else {
+                        break;
+                    };
+                    let text = match frame {
+                        Ok(WsMsg::Text(t)) => t.to_string(),
+                        Ok(WsMsg::Ping(p)) => {
+                            let _ = sink.send(WsMsg::Pong(p)).await;
+                            continue;
+                        }
+                        Ok(WsMsg::Close(cf)) => {
+                            warn!("Gateway closed: {cf:?}");
+                            if let Some(f) = cf {
+                                let code = u16::from(f.code);
+                                if code == 4004 || code == 4010 || code == 4011 || code == 4013 || code == 4014 {
+                                    let _ = event_tx.send(GatewayEvent::Error(format!("Gateway fatal close {code}"))).await;
+                                    shutdown = true;
+                                }
+                            }
+                            break;
+                        }
+                        Err(e) => {
+                            warn!("Gateway WS error: {e}");
+                            break;
+                        }
+                        _ => continue,
+                    };
+
+                    let v: Value = match serde_json::from_str(&text) {
+                        Ok(val) => val,
+                        Err(_) => continue,
+                    };
+                    if let Some(s) = v.get("s").and_then(Value::as_u64) {
+                        last_seq = Some(s);
+                    }
+                    let op = v.get("op").and_then(Value::as_u64).unwrap_or(99);
+                    let d = v.get("d").unwrap_or(&Value::Null);
+                    let t = v.get("t").and_then(Value::as_str).unwrap_or("");
+
+                    match op {
+                        10 => {
+                            let interval_ms = d.get("heartbeat_interval").and_then(Value::as_u64).unwrap_or(41250);
+                            hb_interval = tokio::time::interval(Duration::from_millis(interval_ms));
+                            hb_interval.reset();
+                            hb_ready = true;
+                            if should_resume {
+                                should_resume = false;
+                                let res = json!({
+                                    "op": 6,
+                                    "d": {
+                                        "token": token,
+                                        "session_id": session_id,
+                                        "seq": last_seq
+                                    }
+                                });
+                                let _ = sink.send(WsMsg::Text(res.to_string().into())).await;
+                            } else {
+                                let ident = json!({
+                                    "op": 2,
+                                    "d": {
+                                        "token": token,
+                                        "capabilities": 30717,
+                                        "properties": {
+                                            "os": "Windows",
+                                            "browser": "Chrome",
+                                            "device": ""
+                                        },
+                                        "presence": {
+                                            "status": "online",
+                                            "since": 0,
+                                            "activities": [],
+                                            "afk": false
+                                        },
+                                        "compress": false
+                                    }
+                                });
+                                let _ = sink.send(WsMsg::Text(ident.to_string().into())).await;
+                            }
+                        }
+                        1 => {
+                            let hb = json!({ "op": 1, "d": last_seq });
+                            let _ = sink.send(WsMsg::Text(hb.to_string().into())).await;
+                        }
+                        7 => {
+                            info!("Gateway requested reconnect (OP 7)");
+                            break;
+                        }
+                        9 => {
+                            let resumable = d.as_bool().unwrap_or(false);
+                            if !resumable {
+                                session_id.clear();
+                                resume_url.clear();
+                                last_seq = None;
+                            }
+                            break;
+                        }
+                        0 => {
+                            handle_dispatch(t, d, &mut self_user_id, &mut session_id, &mut resume_url, &mut profiles, &event_tx).await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if shutdown {
+            let _ = sink.close().await;
+            let _ = event_tx
+                .send(GatewayEvent::Status(ConnectionStatus::Disconnected))
+                .await;
+            break;
+        }
+        let _ = event_tx
+            .send(GatewayEvent::Status(ConnectionStatus::Reconnecting))
+            .await;
+        tokio::time::sleep(Duration::from_secs(backoff_s)).await;
+        backoff_s = (backoff_s * 2).min(30);
+    }
+}
+
+fn encode_command(cmd: GatewayCommand) -> Option<Value> {
+    match cmd {
+        GatewayCommand::UpdateVoiceState {
+            guild_id,
+            channel_id,
+            self_mute,
+            self_deaf,
+        } => Some(json!({
+            "op": 4,
+            "d": {
+                "guild_id": guild_id,
+                "channel_id": channel_id,
+                "self_mute": self_mute,
+                "self_deaf": self_deaf
+            }
+        })),
+        GatewayCommand::StreamCreate {
+            guild_id,
+            channel_id,
+        } => {
+            let typ = if guild_id.is_some() { "guild" } else { "call" };
+            Some(json!({
+                "op": 18,
+                "d": {
+                    "type": typ,
+                    "guild_id": guild_id,
+                    "channel_id": channel_id,
+                    "preferred_region": Value::Null
+                }
+            }))
+        }
+        GatewayCommand::StreamDelete { stream_key } => Some(json!({
+            "op": 19,
+            "d": { "stream_key": stream_key }
+        })),
+        GatewayCommand::StreamWatch { stream_key } => Some(json!({
+            "op": 20,
+            "d": { "stream_key": stream_key }
+        })),
+        GatewayCommand::StreamSetPaused { stream_key, paused } => Some(json!({
+            "op": 22,
+            "d": { "stream_key": stream_key, "paused": paused }
+        })),
+        GatewayCommand::Shutdown => None,
+    }
+}
+
+async fn handle_dispatch(
+    t: &str,
+    d: &Value,
+    self_user_id: &mut String,
+    session_id: &mut String,
+    resume_url: &mut String,
+    profiles: &mut HashMap<String, UserProfile>,
+    event_tx: &mpsc::Sender<GatewayEvent>,
+) {
+    match t {
+        "READY" => {
+            // Incremental extraction: copy only the fields Potacord keeps, then drop the giant JSON immediately.
+            let snap = extract_ready_snapshot(d);
+            *self_user_id = snap.user.id.clone();
+            *session_id = snap.session_id.clone();
+            *resume_url = snap.resume_gateway_url.clone();
+            profiles.clear();
+            for (k, v) in &snap.profiles {
+                profiles.insert(k.clone(), v.clone());
+            }
+            info!(
+                "READY: user={} guilds={} dms={} profiles={}",
+                snap.user.username,
+                snap.guilds.len(),
+                snap.dms.len(),
+                snap.profiles.len()
+            );
+            let _ = event_tx.send(GatewayEvent::Ready(snap)).await;
+        }
+        "MESSAGE_CREATE" => {
+            let msg = parse_message_value(d, "");
+            let _ = event_tx.send(GatewayEvent::MessageCreate(msg)).await;
+        }
+        "VOICE_STATE_UPDATE" => {
+            let uid = str_field(d, "user_id");
+            let cid = str_field(d, "channel_id");
+            let gid = str_field(d, "guild_id");
+            let sid = str_field(d, "session_id");
+            let prof = profiles.get(&uid);
+            let mut display_name = prof.map(|p| p.best_name().to_string()).unwrap_or_default();
+            let mut avatar_url = prof.and_then(|p| p.avatar_url(128)).unwrap_or_default();
+            if let Some(member_user) = d.get("member").and_then(|m| m.get("user")) {
+                let p = parse_profile(member_user);
+                if display_name.is_empty() {
+                    display_name = p.best_name().to_string();
+                }
+                if avatar_url.is_empty() {
+                    avatar_url = p.avatar_url(128).unwrap_or_default();
+                }
+                profiles.insert(p.id.clone(), p);
+            }
+            if display_name.is_empty() {
+                display_name = uid.clone();
+            }
+            let is_self = !self_user_id.is_empty() && uid == *self_user_id;
+            let peer = VoicePeer {
+                user_id: uid,
+                display_name,
+                avatar_url,
+                channel_id: cid,
+                guild_id: gid,
+                self_mute: d.get("self_mute").and_then(Value::as_bool).unwrap_or(false),
+                self_deaf: d.get("self_deaf").and_then(Value::as_bool).unwrap_or(false),
+                ..Default::default()
+            };
+            let _ = event_tx
+                .send(GatewayEvent::VoiceStateUpdate {
+                    peer,
+                    session_id: sid,
+                    is_self,
+                })
+                .await;
+        }
+        "VOICE_SERVER_UPDATE" => {
+            let gid = str_field(d, "guild_id");
+            let cid = str_field(d, "channel_id");
+            let token = str_field(d, "token");
+            let endpoint = str_field(d, "endpoint");
+            if !token.is_empty() && !endpoint.is_empty() {
+                let _ = event_tx
+                    .send(GatewayEvent::VoiceServerUpdate {
+                        guild_id: gid,
+                        channel_id: cid,
+                        token,
+                        endpoint,
+                    })
+                    .await;
+            }
+        }
+        "STREAM_CREATE" => {
+            let stream_key = str_field(d, "stream_key");
+            let rtc_server_id = str_field(d, "rtc_server_id");
+            let region = str_field(d, "region");
+            if !stream_key.is_empty() {
+                let _ = event_tx
+                    .send(GatewayEvent::StreamCreate {
+                        stream_key,
+                        rtc_server_id,
+                        region,
+                    })
+                    .await;
+            }
+        }
+        "STREAM_SERVER_UPDATE" => {
+            let stream_key = str_field(d, "stream_key");
+            let token = str_field(d, "token");
+            let endpoint = str_field(d, "endpoint");
+            if !stream_key.is_empty() && !token.is_empty() && !endpoint.is_empty() {
+                let _ = event_tx
+                    .send(GatewayEvent::StreamServerUpdate {
+                        stream_key,
+                        token,
+                        endpoint,
+                    })
+                    .await;
+            }
+        }
+        "STREAM_DELETE" => {
+            let stream_key = str_field(d, "stream_key");
+            if !stream_key.is_empty() {
+                let _ = event_tx
+                    .send(GatewayEvent::StreamDelete { stream_key })
+                    .await;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_profile(u: &Value) -> UserProfile {
+    UserProfile {
+        id: str_field(u, "id"),
+        username: str_field(u, "username"),
+        display_name: str_field(u, "global_name"),
+        avatar: str_field(u, "avatar"),
+    }
+}
+
+pub fn extract_ready_snapshot(d: &Value) -> ReadySnapshot {
+    let mut snap = ReadySnapshot::default();
+    if let Some(u) = d.get("user") {
+        snap.user = UserSelf {
+            id: str_field(u, "id"),
+            username: str_field(u, "username"),
+            global_name: str_field(u, "global_name"),
+            avatar: str_field(u, "avatar"),
+        };
+    }
+    snap.session_id = str_field(d, "session_id");
+    snap.resume_gateway_url = str_field(d, "resume_gateway_url");
+
+    if let Some(users) = d.get("users").and_then(Value::as_array) {
+        for u in users {
+            let p = parse_profile(u);
+            if !p.id.is_empty() {
+                snap.profiles.insert(p.id.clone(), p);
+            }
+        }
+    }
+
+    if let Some(pcs) = d.get("private_channels").and_then(Value::as_array) {
+        for pc in pcs {
+            let kind =
+                ChannelKind::from_discord_type(pc.get("type").and_then(Value::as_u64).unwrap_or(1));
+            let mut name = str_field(pc, "name");
+            let mut avatar_url = String::new();
+            let mut rcount = 0usize;
+            if let Some(rec_ids) = pc.get("recipient_ids").and_then(Value::as_array) {
+                rcount = rec_ids.len();
+                if name.is_empty() {
+                    let names: Vec<String> = rec_ids
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(|id| snap.profiles.get(id).map(|p| p.best_name().to_string()))
+                        .collect();
+                    name = if names.is_empty() {
+                        "DM".to_string()
+                    } else {
+                        names.join(", ")
+                    };
+                }
+                if let Some(first_id) = rec_ids.first().and_then(Value::as_str) {
+                    if let Some(p) = snap.profiles.get(first_id) {
+                        avatar_url = p.avatar_url(64).unwrap_or_default();
+                    }
+                }
+            }
+            if name.is_empty() {
+                name = "Group DM".to_string();
+            }
+            snap.dms.push(Channel {
+                id: str_field(pc, "id"),
+                guild_id: String::new(),
+                parent_id: String::new(),
+                name,
+                kind,
+                position: 0,
+                last_message_id: str_field(pc, "last_message_id"),
+                recipient_avatar_url: avatar_url,
+                recipient_count: rcount,
+            });
+        }
+        sort_dm_channels_desc(&mut snap.dms);
+    }
+
+    if let Some(guilds) = d.get("guilds").and_then(Value::as_array) {
+        for g in guilds {
+            let gid = str_field(g, "id");
+            let props = g.get("properties").unwrap_or(g);
+            let mut channels = Vec::new();
+            if let Some(ch_arr) = g.get("channels").and_then(Value::as_array) {
+                for ch in ch_arr {
+                    channels.push(parse_channel_value(ch, &gid));
+                }
+                channels.sort_by_key(|c| c.position);
+            }
+            if let Some(vs_arr) = g.get("voice_states").and_then(Value::as_array) {
+                for vs in vs_arr {
+                    let uid = str_field(vs, "user_id");
+                    let cid = str_field(vs, "channel_id");
+                    if uid.is_empty() || cid.is_empty() {
+                        continue;
+                    }
+                    let prof = snap.profiles.get(&uid);
+                    let peer = VoicePeer {
+                        user_id: uid.clone(),
+                        display_name: prof
+                            .map(|p| p.best_name().to_string())
+                            .unwrap_or_else(|| uid.clone()),
+                        avatar_url: prof.and_then(|p| p.avatar_url(128)).unwrap_or_default(),
+                        channel_id: cid.clone(),
+                        guild_id: gid.clone(),
+                        self_mute: vs.get("self_mute").and_then(Value::as_bool).unwrap_or(false),
+                        self_deaf: vs.get("self_deaf").and_then(Value::as_bool).unwrap_or(false),
+                        ..Default::default()
+                    };
+                    snap.voice_states.insert(uid.clone(), peer);
+                    if vs.get("self_stream").and_then(Value::as_bool).unwrap_or(false) {
+                        snap.streams.push(LiveStreamInfo {
+                            stream_key: LiveStreamInfo::build_stream_key(&gid, &cid, &uid),
+                            guild_id: gid.clone(),
+                            channel_id: cid,
+                            owner_user_id: uid.clone(),
+                            owner_name: prof
+                                .map(|p| p.best_name().to_string())
+                                .unwrap_or_else(|| uid.clone()),
+                            viewer_count: 0,
+                            is_self: uid == snap.user.id,
+                        });
+                    }
+                }
+            }
+            snap.guilds.push(Guild {
+                id: gid,
+                name: str_field(props, "name"),
+                icon: str_field(props, "icon"),
+                channels,
+            });
+        }
+    }
+
+    snap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_extraction_keeps_group_dm_and_streams() {
+        let raw = json!({
+            "user": { "id": "100", "username": "sedsu", "global_name": "Sedsu" },
+            "session_id": "abc",
+            "resume_gateway_url": "wss://resume.example",
+            "users": [
+                { "id": "200", "username": "friend", "global_name": "Friend", "avatar": "av2" }
+            ],
+            "private_channels": [
+                { "id": "10", "type": 1, "recipient_ids": ["200"], "last_message_id": null },
+                { "id": "20", "type": 3, "name": "Squad", "recipient_ids": ["200"], "last_message_id": "99999" }
+            ],
+            "guilds": [
+                {
+                    "id": "500",
+                    "properties": { "name": "Test Guild", "icon": "ic" },
+                    "channels": [
+                        { "id": "501", "type": 2, "name": "Voice", "position": 1 },
+                        { "id": "502", "type": 0, "name": "general", "position": 0 }
+                    ],
+                    "voice_states": [
+                        { "user_id": "200", "channel_id": "501", "self_stream": true }
+                    ],
+                    "emojis": [{ "huge": "ignored" }]
+                }
+            ]
+        });
+        let snap = extract_ready_snapshot(&raw);
+        assert_eq!(snap.user.id, "100");
+        assert_eq!(snap.dms.len(), 2);
+        assert_eq!(snap.dms[0].id, "20");
+        assert_eq!(snap.dms[0].kind, ChannelKind::GroupDm);
+        assert_eq!(snap.dms[1].id, "10");
+        assert_eq!(snap.guilds[0].channels[0].name, "general");
+        assert_eq!(snap.streams.len(), 1);
+        assert_eq!(snap.streams[0].stream_key, "guild:500:501:200");
+    }
+}

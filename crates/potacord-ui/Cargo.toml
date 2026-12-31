@@ -1,0 +1,21 @@
+[package]
+name = "potacord-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "potacord"
+path = "src/main.rs"
+
+[dependencies]
+potacord-core = { path = "../potacord-core" }
+potacord-voice = { path = "../potacord-voice" }
+potacord-video = { path = "../potacord-video" }
+eframe.workspace = true
+image.workspace = true
+lru.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true

@@ -1,0 +1,156 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    En,
+    Es,
+}
+
+impl Default for Language {
+    fn default() -> Self {
+        Self::Es
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiTheme {
+    Blurple,
+    Midnight,
+    Emerald,
+    Crimson,
+    Potato,
+}
+
+impl Default for UiTheme {
+    fn default() -> Self {
+        Self::Blurple
+    }
+}
+
+impl UiTheme {
+    pub const ALL: [UiTheme; 5] = [
+        Self::Blurple,
+        Self::Midnight,
+        Self::Emerald,
+        Self::Crimson,
+        Self::Potato,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blurple => "Blurple",
+            Self::Midnight => "Midnight",
+            Self::Emerald => "Emerald",
+            Self::Crimson => "Crimson",
+            Self::Potato => "Potato",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoLivePreset {
+    P720Fps30,
+    P720Fps60,
+    P1080Fps60,
+}
+
+impl Default for GoLivePreset {
+    fn default() -> Self {
+        Self::P720Fps60
+    }
+}
+
+impl GoLivePreset {
+    pub const ALL: [GoLivePreset; 3] = [Self::P720Fps30, Self::P720Fps60, Self::P1080Fps60];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::P720Fps30 => "720p 30 FPS",
+            Self::P720Fps60 => "720p 60 FPS",
+            Self::P1080Fps60 => "1080p 60 FPS",
+        }
+    }
+
+    pub fn dimensions(self) -> (u32, u32, u32, u32) {
+        match self {
+            Self::P720Fps30 => (1280, 720, 30, 3000),
+            Self::P720Fps60 => (1280, 720, 60, 4500),
+            Self::P1080Fps60 => (1920, 1080, 60, 6000),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub token: String,
+    pub theme: UiTheme,
+    pub language: Language,
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    pub mic_gain: f32,
+    pub vad_threshold: f32,
+    pub start_muted: bool,
+    pub go_live_preset: GoLivePreset,
+    pub go_live_bitrate_kbps: u32,
+    pub minimize_to_tray: bool,
+    pub desktop_user_agent: String,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            token: String::new(),
+            theme: UiTheme::Blurple,
+            language: Language::Es,
+            input_device: None,
+            output_device: None,
+            mic_gain: 1.0,
+            vad_threshold: 0.018,
+            start_muted: false,
+            go_live_preset: GoLivePreset::P720Fps60,
+            go_live_bitrate_kbps: 4500,
+            minimize_to_tray: false,
+            desktop_user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36".to_string(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn config_path() -> PathBuf {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            PathBuf::from(appdata).join("Potacord").join("config.json")
+        } else {
+            PathBuf::from("config.json")
+        }
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
+                return cfg;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let body = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        fs::write(&path, body)
+    }
+
+    pub fn effective_bitrate_kbps(&self) -> u32 {
+        self.go_live_bitrate_kbps.clamp(800, 12000)
+    }
+}
