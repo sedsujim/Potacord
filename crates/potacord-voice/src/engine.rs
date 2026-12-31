@@ -1,4 +1,4 @@
-use crate::audio::{CapturePacket, FRAME_SIZE, WasapiAudio};
+use crate::audio::{CapturePacket, FRAME_SIZE, OPUS_SILENCE, WasapiAudio};
 use crate::dave::DaveController;
 use crate::rtp::{AeadMode, build_rtp_header, decrypt_rtp_packet, encrypt_rtp_packet};
 use futures_util::{SinkExt, StreamExt};
@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
@@ -89,7 +89,11 @@ pub fn spawn_voice_engine(
     VoiceHandle { tx: cmd_tx }
 }
 
-pub async fn udp_ip_discovery(sock: &UdpSocket, remote: SocketAddr, ssrc: u32) -> Result<(String, u16), String> {
+pub async fn udp_ip_discovery(
+    sock: &UdpSocket,
+    remote: SocketAddr,
+    ssrc: u32,
+) -> Result<(String, u16), String> {
     let mut req = [0u8; 74];
     req[0..2].copy_from_slice(&1u16.to_be_bytes());
     req[2..4].copy_from_slice(&70u16.to_be_bytes());
@@ -127,6 +131,10 @@ async fn run_voice_session(
 
     let endpoint = params.endpoint.trim_end_matches('/');
     let ws_url = format!("wss://{endpoint}/?v=8");
+    info!(
+        "Connecting Voice Gateway v8: url={ws_url} server_id={} channel_id={}",
+        params.server_id, params.channel_id
+    );
     let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .map_err(|e| format!("Voice WS connect failed: {e}"))?;
@@ -160,10 +168,9 @@ async fn run_voice_session(
     let mic_gain = Arc::new(Mutex::new(params.mic_gain));
     let vad_threshold = Arc::new(Mutex::new(params.vad_threshold));
     let mic_muted = Arc::new(AtomicBool::new(params.start_muted));
-    let (cap_tx, mut cap_rx) = mpsc::channel::<CapturePacket>(16);
+    let (cap_tx, mut cap_rx) = mpsc::channel::<CapturePacket>(24);
 
-    // cpal::Stream is !Send on Windows WASAPI; keep it alive on a dedicated owner thread
-    // while sharing the Send+Sync VoiceMixer Arc with the async voice task.
+    // cpal::Stream is !Send on Windows WASAPI; keep it alive on a dedicated owner thread.
     let (audio_stop_tx, audio_stop_rx) = std::sync::mpsc::channel::<()>();
     let (mixer_tx, mixer_rx) = tokio::sync::oneshot::channel();
     let in_dev_opt = params.input_device.clone();
@@ -194,11 +201,15 @@ async fn run_voice_session(
     let mut hb_interval = tokio::time::interval(Duration::from_secs(13));
     hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut hb_ready = false;
+    let mut last_seq: i64 = -1;
     let mut rtp_seq = 0u16;
     let mut rtp_ts = 0u32;
     let mut nonce_counter = 1u32;
     let mut was_speaking = false;
     let mut rx_buf = [0u8; 2048];
+    let mut tx_packets = 0u64;
+    let mut rx_packets = 0u64;
+    let mut last_meter_emit = Instant::now();
 
     loop {
         tokio::select! {
@@ -207,7 +218,7 @@ async fn run_voice_session(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
-                let hb = json!({ "op": 3, "d": { "t": nonce, "seq_ack": 0 } });
+                let hb = json!({ "op": 3, "d": { "t": nonce, "seq_ack": last_seq } });
                 if sink.send(WsMsg::Text(hb.to_string().into())).await.is_err() {
                     break;
                 }
@@ -246,11 +257,15 @@ async fn run_voice_session(
             }
             cap = cap_rx.recv() => {
                 let Some(pkt) = cap else { continue; };
-                let _ = event_tx.try_send(VoiceEvent::SelfMeter {
-                    rms: pkt.rms,
-                    speaking: pkt.speaking,
-                });
-                if pkt.speaking != was_speaking && my_ssrc != 0 {
+                let speaking_flipped = pkt.speaking != was_speaking;
+                if speaking_flipped || last_meter_emit.elapsed() >= Duration::from_millis(100) {
+                    last_meter_emit = Instant::now();
+                    let _ = event_tx.try_send(VoiceEvent::SelfMeter {
+                        rms: pkt.rms,
+                        speaking: pkt.speaking,
+                    });
+                }
+                if speaking_flipped && my_ssrc != 0 {
                     was_speaking = pkt.speaking;
                     let sp = json!({
                         "op": 5,
@@ -262,17 +277,23 @@ async fn run_voice_session(
                     });
                     let _ = sink.send(WsMsg::Text(sp.to_string().into())).await;
                 }
-                if let (Some(sock), Some(addr), Some(mode), Some(key)) =
-                    (&udp_sock, remote_addr, aead_mode, &secret_key)
-                {
-                    // Fail-closed: if DAVE was negotiated (>0) and isn't ready yet, skip plaintext TX.
-                    if let Some(dave_payload) = dave.encrypt_audio_opus(&pkt.opus) {
-                        rtp_seq = rtp_seq.wrapping_add(1);
-                        rtp_ts = rtp_ts.wrapping_add(FRAME_SIZE as u32);
-                        let hdr = build_rtp_header(120, false, rtp_seq, rtp_ts, my_ssrc);
-                        nonce_counter = nonce_counter.wrapping_add(1);
-                        if let Ok(encrypted) = encrypt_rtp_packet(mode, key, &hdr, &dave_payload, nonce_counter) {
-                            let _ = sock.send_to(&encrypted, addr).await;
+                if pkt.send_udp && !pkt.opus.is_empty() {
+                    if let (Some(sock), Some(addr), Some(mode), Some(key)) =
+                        (&udp_sock, remote_addr, aead_mode, &secret_key)
+                    {
+                        if let Some(dave_payload) = dave.encrypt_audio_opus(&pkt.opus) {
+                            rtp_seq = rtp_seq.wrapping_add(1);
+                            rtp_ts = rtp_ts.wrapping_add(FRAME_SIZE as u32);
+                            let hdr = build_rtp_header(120, false, rtp_seq, rtp_ts, my_ssrc);
+                            nonce_counter = nonce_counter.wrapping_add(1);
+                            if let Ok(encrypted) = encrypt_rtp_packet(mode, key, &hdr, &dave_payload, nonce_counter) {
+                                if sock.send_to(&encrypted, addr).await.is_ok() {
+                                    tx_packets += 1;
+                                    if tx_packets == 1 {
+                                        info!("Voice first audio UDP packet sent (dave_active={})", dave.is_active());
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -291,6 +312,10 @@ async fn run_voice_session(
                                 let uid_str = ssrc_to_user.get(&hdr.ssrc).cloned().unwrap_or_default();
                                 let sender_u64 = uid_str.parse::<u64>().unwrap_or(0);
                                 if let Some(opus) = dave.decrypt_audio_opus(sender_u64, &transport_plain) {
+                                    rx_packets += 1;
+                                    if rx_packets == 1 {
+                                        info!("Voice first audio UDP packet received (ssrc={}, uid={})", hdr.ssrc, uid_str);
+                                    }
                                     let (vol, muted) = peer_prefs.get(&uid_str).copied().unwrap_or((1.0, false));
                                     let rms = mixer.lock()
                                         .map(|mut mx| mx.push_opus(hdr.ssrc, hdr.sequence, &opus, vol, muted))
@@ -313,55 +338,68 @@ async fn run_voice_session(
                 let Some(frame) = ws_msg else { break; };
                 match frame {
                     Ok(WsMsg::Binary(bin)) => {
-                        if bin.is_empty() { continue; }
-                        // Discord DAVE binary voice messages: [seq: u16 BE][opcode: u8][payload...]
-                        if bin.len() >= 3 {
-                            let op = bin[2];
-                            let payload = &bin[3..];
-                            match op {
-                                25 => dave.handle_external_sender(payload),
-                                27 => {
-                                    if let Some(cw) = dave.handle_proposals(payload) {
-                                        let mut out = Vec::with_capacity(1 + cw.len());
-                                        out.push(28u8);
-                                        out.extend_from_slice(&cw);
+                        if bin.len() < 3 { continue; }
+                        last_seq = u16::from_be_bytes([bin[0], bin[1]]) as i64;
+                        let op = bin[2];
+                        let payload = &bin[3..];
+                        match op {
+                            25 => dave.handle_external_sender(payload),
+                            27 => {
+                                if let Some(cw) = dave.handle_proposals(payload) {
+                                    let mut out = Vec::with_capacity(1 + cw.len());
+                                    out.push(28u8);
+                                    out.extend_from_slice(&cw);
+                                    let _ = sink.send(WsMsg::Binary(out.into())).await;
+                                }
+                            }
+                            29 => match dave.handle_announce_commit(payload) {
+                                Ok(Some(tid)) => {
+                                    let ready = json!({ "op": 23, "d": { "transition_id": tid } });
+                                    let _ = sink.send(WsMsg::Text(ready.to_string().into())).await;
+                                }
+                                Ok(None) => {
+                                    let _ = event_tx.send(VoiceEvent::DaveState { enabled: dave.is_required(), active: dave.is_active() }).await;
+                                }
+                                Err((tid, e)) => {
+                                    warn!("DAVE OP 29 error (tid={tid}): {e}");
+                                    let inv = json!({ "op": 31, "d": { "transition_id": tid } });
+                                    let _ = sink.send(WsMsg::Text(inv.to_string().into())).await;
+                                    if let Some(kp) = dave.reset_and_rekey() {
+                                        let mut out = Vec::with_capacity(1 + kp.len());
+                                        out.push(26u8);
+                                        out.extend_from_slice(&kp);
                                         let _ = sink.send(WsMsg::Binary(out.into())).await;
                                     }
                                 }
-                                29 => match dave.handle_announce_commit(payload) {
-                                    Ok(Some(tid)) => {
-                                        let ready = json!({ "op": 23, "d": { "transition_id": tid } });
-                                        let _ = sink.send(WsMsg::Text(ready.to_string().into())).await;
+                            },
+                            30 => match dave.handle_welcome(payload) {
+                                Ok(Some(tid)) => {
+                                    let ready = json!({ "op": 23, "d": { "transition_id": tid } });
+                                    let _ = sink.send(WsMsg::Text(ready.to_string().into())).await;
+                                }
+                                Ok(None) => {
+                                    let _ = event_tx.send(VoiceEvent::DaveState { enabled: dave.is_required(), active: dave.is_active() }).await;
+                                }
+                                Err((tid, e)) => {
+                                    warn!("DAVE OP 30 error (tid={tid}): {e}");
+                                    let inv = json!({ "op": 31, "d": { "transition_id": tid } });
+                                    let _ = sink.send(WsMsg::Text(inv.to_string().into())).await;
+                                    if let Some(kp) = dave.reset_and_rekey() {
+                                        let mut out = Vec::with_capacity(1 + kp.len());
+                                        out.push(26u8);
+                                        out.extend_from_slice(&kp);
+                                        let _ = sink.send(WsMsg::Binary(out.into())).await;
                                     }
-                                    Ok(None) => {
-                                        let _ = event_tx.send(VoiceEvent::DaveState { enabled: dave.is_required(), active: dave.is_active() }).await;
-                                    }
-                                    Err(e) => {
-                                        warn!("DAVE OP 29 error: {e}");
-                                        if let Some(kp) = dave.reset_and_rekey() {
-                                            let mut out = Vec::with_capacity(1 + kp.len());
-                                            out.push(26u8);
-                                            out.extend_from_slice(&kp);
-                                            let _ = sink.send(WsMsg::Binary(out.into())).await;
-                                        }
-                                    }
-                                },
-                                30 => match dave.handle_welcome(payload) {
-                                    Ok(Some(tid)) => {
-                                        let ready = json!({ "op": 23, "d": { "transition_id": tid } });
-                                        let _ = sink.send(WsMsg::Text(ready.to_string().into())).await;
-                                    }
-                                    Ok(None) => {
-                                        let _ = event_tx.send(VoiceEvent::DaveState { enabled: dave.is_required(), active: dave.is_active() }).await;
-                                    }
-                                    Err(e) => warn!("DAVE OP 30 error: {e}"),
-                                },
-                                _ => {}
-                            }
+                                }
+                            },
+                            _ => {}
                         }
                     }
                     Ok(WsMsg::Text(text)) => {
                         let Ok(v) = serde_json::from_str::<Value>(&text) else { continue; };
+                        if let Some(seq) = v.get("seq").and_then(Value::as_i64) {
+                            last_seq = seq;
+                        }
                         let op = v.get("op").and_then(Value::as_u64).unwrap_or(99);
                         let d = v.get("d").unwrap_or(&Value::Null);
                         match op {
@@ -393,6 +431,7 @@ async fn run_voice_session(
                                 let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await
                                     .map_err(|e| format!("UDP bind failed: {e}"))?);
                                 let (ext_ip, ext_port) = udp_ip_discovery(&sock, raddr, my_ssrc).await?;
+                                info!("Voice UDP discovery OK: ext={ext_ip}:{ext_port} ssrc={my_ssrc} mode={chosen}");
                                 remote_addr = Some(raddr);
                                 udp_sock = Some(sock);
                                 let sel = json!({
@@ -433,6 +472,24 @@ async fn run_voice_session(
                                     out.extend_from_slice(&kp);
                                     let _ = sink.send(WsMsg::Binary(out.into())).await;
                                 }
+
+                                // Punch NAT / SFU route immediately with initial OP 5 + 5 Opus silence frames.
+                                if let (Some(sock), Some(addr)) = (&udp_sock, remote_addr) {
+                                    let sp_on = json!({ "op": 5, "d": { "speaking": 1, "delay": 0, "ssrc": my_ssrc } });
+                                    let _ = sink.send(WsMsg::Text(sp_on.to_string().into())).await;
+                                    for _ in 0..5 {
+                                        rtp_seq = rtp_seq.wrapping_add(1);
+                                        rtp_ts = rtp_ts.wrapping_add(FRAME_SIZE as u32);
+                                        let hdr = build_rtp_header(120, false, rtp_seq, rtp_ts, my_ssrc);
+                                        nonce_counter = nonce_counter.wrapping_add(1);
+                                        if let Ok(enc) = encrypt_rtp_packet(mode, &key, &hdr, &OPUS_SILENCE, nonce_counter) {
+                                            let _ = sock.send_to(&enc, addr).await;
+                                        }
+                                    }
+                                    let sp_off = json!({ "op": 5, "d": { "speaking": 0, "delay": 0, "ssrc": my_ssrc } });
+                                    let _ = sink.send(WsMsg::Text(sp_off.to_string().into())).await;
+                                }
+
                                 info!("Voice connected! mode={} dave_v={}", mode.as_str(), dave_ver);
                                 let _ = event_tx.send(VoiceEvent::DaveState { enabled: dave.is_required(), active: dave.is_active() }).await;
                                 let _ = event_tx.send(VoiceEvent::Status(VoiceStatus::Connected)).await;
@@ -443,6 +500,9 @@ async fn run_voice_session(
                                 let speaking = d.get("speaking").and_then(Value::as_u64).unwrap_or(0) != 0;
                                 if ssrc != 0 && !uid.is_empty() {
                                     ssrc_to_user.insert(ssrc, uid.clone());
+                                    if let Ok(u64_id) = uid.parse::<u64>() {
+                                        dave.add_users(&[u64_id]);
+                                    }
                                     let _ = event_tx.try_send(VoiceEvent::PeerSpeaking {
                                         user_id: uid,
                                         ssrc,
@@ -451,12 +511,55 @@ async fn run_voice_session(
                                     });
                                 }
                             }
+                            11 => {
+                                // CLIENTS_CONNECT
+                                if let Some(arr) = d.get("user_ids").and_then(Value::as_array) {
+                                    let ids: Vec<u64> = arr.iter()
+                                        .filter_map(Value::as_str)
+                                        .filter_map(|s| s.parse().ok())
+                                        .collect();
+                                    dave.add_users(&ids);
+                                }
+                            }
+                            12 => {
+                                // VIDEO / SSRC mapping
+                                let uid = d.get("user_id").and_then(Value::as_str).unwrap_or("").to_string();
+                                let audio_ssrc = d.get("audio_ssrc").and_then(Value::as_u64).unwrap_or(0) as u32;
+                                if audio_ssrc != 0 && !uid.is_empty() {
+                                    ssrc_to_user.insert(audio_ssrc, uid.clone());
+                                    if let Ok(u64_id) = uid.parse::<u64>() {
+                                        dave.add_users(&[u64_id]);
+                                    }
+                                }
+                            }
+                            13 => {
+                                // CLIENT_DISCONNECT
+                                let uid = d.get("user_id").and_then(Value::as_str).unwrap_or("").to_string();
+                                if !uid.is_empty() {
+                                    if let Ok(u64_id) = uid.parse::<u64>() {
+                                        dave.remove_user(u64_id);
+                                    }
+                                    let dead_ssrcs: Vec<u32> = ssrc_to_user
+                                        .iter()
+                                        .filter(|(_, u)| *u == &uid)
+                                        .map(|(&s, _)| s)
+                                        .collect();
+                                    for s in dead_ssrcs {
+                                        ssrc_to_user.remove(&s);
+                                        if let Ok(mut mx) = mixer.lock() {
+                                            mx.remove_peer(s);
+                                        }
+                                    }
+                                }
+                            }
                             21 => {
                                 let tid = d.get("transition_id").and_then(Value::as_u64).unwrap_or(0) as u16;
                                 let ver = d.get("protocol_version").and_then(Value::as_u64).unwrap_or(0) as u16;
                                 if dave.handle_prepare_transition(tid, ver) {
                                     let ready = json!({ "op": 23, "d": { "transition_id": tid } });
                                     let _ = sink.send(WsMsg::Text(ready.to_string().into())).await;
+                                } else {
+                                    let _ = event_tx.send(VoiceEvent::DaveState { enabled: dave.is_required(), active: dave.is_active() }).await;
                                 }
                             }
                             22 => {
@@ -465,8 +568,9 @@ async fn run_voice_session(
                                 let _ = event_tx.send(VoiceEvent::DaveState { enabled: dave.is_required(), active }).await;
                             }
                             24 => {
+                                let epoch = d.get("epoch").and_then(Value::as_u64).unwrap_or(0);
                                 let ver = d.get("protocol_version").and_then(Value::as_u64).unwrap_or(0) as u16;
-                                if let Some(kp) = dave.init_version(ver) {
+                                if let Some(kp) = dave.handle_prepare_epoch(epoch, ver) {
                                     let mut out = Vec::with_capacity(1 + kp.len());
                                     out.push(26u8);
                                     out.extend_from_slice(&kp);
@@ -476,7 +580,14 @@ async fn run_voice_session(
                             _ => {}
                         }
                     }
-                    Ok(WsMsg::Close(_)) | Err(_) => break,
+                    Ok(WsMsg::Close(cf)) => {
+                        warn!("Voice WS closed: {cf:?}");
+                        break;
+                    }
+                    Err(e) => {
+                        warn!("Voice WS error: {e}");
+                        break;
+                    }
                     _ => {}
                 }
             }

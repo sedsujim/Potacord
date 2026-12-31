@@ -1,6 +1,12 @@
-use crate::models::{Attachment, Channel, ChannelKind, Message, UserSelf, sort_dm_channels_desc};
+use crate::models::{
+    Attachment, Channel, ChannelKind, GifItem, Message, MessageEmbed, UserSelf,
+    sort_dm_channels_desc,
+};
 use base64::Engine;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::header::{
+    ACCEPT, ACCEPT_LANGUAGE, AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, ORIGIN,
+    REFERER, SET_COOKIE, USER_AGENT,
+};
 use serde_json::{Value, json};
 use thiserror::Error;
 
@@ -50,7 +56,7 @@ impl DiscordRest {
         let super_properties =
             base64::engine::general_purpose::STANDARD.encode(props.to_string().as_bytes());
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(20))
             .build()
             .expect("failed to build reqwest client");
         Self {
@@ -72,6 +78,15 @@ impl DiscordRest {
         if let Ok(sp) = HeaderValue::from_str(&self.super_properties) {
             h.insert("x-super-properties", sp);
         }
+        h.insert(ACCEPT, HeaderValue::from_static("*/*"));
+        h.insert(
+            ACCEPT_LANGUAGE,
+            HeaderValue::from_static("en-US,en;q=0.9,es;q=0.8"),
+        );
+        h.insert("x-discord-locale", HeaderValue::from_static("en-US"));
+        h.insert("x-discord-timezone", HeaderValue::from_static("UTC"));
+        h.insert(ORIGIN, HeaderValue::from_static("https://discord.com"));
+        h.insert(REFERER, HeaderValue::from_static("https://discord.com/app"));
         h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if let Some(tok) = token {
             if !tok.is_empty() {
@@ -83,8 +98,124 @@ impl DiscordRest {
         h
     }
 
+    /// Pre-flight `GET /api/v9/experiments` matching PSCordia's `remote_auth.cpp` to obtain
+    /// `X-Fingerprint` and `__dcfduid` / `__sdcfduid` cookies before `/auth/login`.
+    async fn fetch_login_fingerprint_and_cookies(&self) -> (String, String) {
+        let url = format!("{DISCORD_API_BASE}/experiments");
+        let mut hdr = self.base_headers(None);
+        hdr.insert(REFERER, HeaderValue::from_static("https://discord.com/login"));
+        let Ok(resp) = self.client.get(url).headers(hdr).send().await else {
+            return (String::new(), String::new());
+        };
+        let mut cookies = Vec::new();
+        for val in resp.headers().get_all(SET_COOKIE).iter() {
+            if let Ok(s) = val.to_str() {
+                if let Some(pair) = s.split(';').next() {
+                    let trimmed = pair.trim();
+                    if !trimmed.is_empty() {
+                        cookies.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        let cookie_hdr = cookies.join("; ");
+        let fp = if resp.status().is_success() {
+            resp.json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v.get("fingerprint").and_then(Value::as_str).map(|s| s.to_string()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        (fp, cookie_hdr)
+    }
+
+    async fn post_auth_json(&self, path: &str, payload: Value) -> DirectLoginResult {
+        let (fingerprint, cookies) = self.fetch_login_fingerprint_and_cookies().await;
+        let url = format!("{DISCORD_API_BASE}{path}");
+        let mut hdr = self.base_headers(None);
+        hdr.insert(REFERER, HeaderValue::from_static("https://discord.com/login"));
+        hdr.insert("sec-fetch-dest", HeaderValue::from_static("empty"));
+        hdr.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
+        hdr.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        if !fingerprint.is_empty() {
+            if let Ok(v) = HeaderValue::from_str(&fingerprint) {
+                hdr.insert("x-fingerprint", v);
+            }
+        }
+        if !cookies.is_empty() {
+            if let Ok(v) = HeaderValue::from_str(&cookies) {
+                hdr.insert(COOKIE, v);
+            }
+        }
+
+        let resp = match self.client.post(url).headers(hdr).json(&payload).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return DirectLoginResult::Failed {
+                    error: format!("Network error: {e}"),
+                }
+            }
+        };
+        let status = resp.status();
+        let body_text = resp.text().await.unwrap_or_default();
+        let body: Value = match serde_json::from_str(&body_text) {
+            Ok(v) => v,
+            Err(_) => {
+                return DirectLoginResult::Failed {
+                    error: format!("Invalid login response ({status})"),
+                }
+            }
+        };
+        if status.is_success() {
+            if let Some(tok) = body.get("token").and_then(Value::as_str) {
+                if !tok.is_empty() {
+                    return DirectLoginResult::Success {
+                        token: tok.to_string(),
+                    };
+                }
+            }
+            if body.get("mfa").and_then(Value::as_bool).unwrap_or(false) {
+                if let Some(ticket) = body.get("ticket").and_then(Value::as_str) {
+                    return DirectLoginResult::NeedsMfa {
+                        ticket: ticket.to_string(),
+                    };
+                }
+            }
+        }
+
+        if body.get("captcha_key").is_some() || body.get("captcha_service").is_some() {
+            return DirectLoginResult::Failed {
+                error: "Discord pidió CAPTCHA. Usa la pestaña QR Discord (más rápido y sin CAPTCHA)."
+                    .to_string(),
+            };
+        }
+        if let Some(errors) = body.get("errors").and_then(Value::as_object) {
+            for (_field, val) in errors {
+                if let Some(first_msg) = val
+                    .get("_errors")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                {
+                    return DirectLoginResult::Failed {
+                        error: format!("{status}: {first_msg}"),
+                    };
+                }
+            }
+        }
+        let msg = body
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Login rejected (use QR Discord tab instead)");
+        DirectLoginResult::Failed {
+            error: format!("{status}: {msg}"),
+        }
+    }
+
     pub async fn login_email_password(&self, email: &str, password: &str) -> DirectLoginResult {
-        let url = format!("{DISCORD_API_BASE}/auth/login");
         let payload = json!({
             "login": email,
             "password": password,
@@ -92,99 +223,45 @@ impl DiscordRest {
             "login_source": Value::Null,
             "gift_code_sku_id": Value::Null
         });
-        let resp = match self
-            .client
-            .post(url)
-            .headers(self.base_headers(None))
-            .json(&payload)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                return DirectLoginResult::Failed {
-                    error: format!("Network error: {e}"),
-                }
-            }
-        };
-        let status = resp.status();
-        let body: Value = match resp.json().await {
-            Ok(v) => v,
-            Err(e) => {
-                return DirectLoginResult::Failed {
-                    error: format!("Invalid login response ({status}): {e}"),
-                }
-            }
-        };
-        if let Some(tok) = body.get("token").and_then(Value::as_str) {
-            if !tok.is_empty() {
-                return DirectLoginResult::Success {
-                    token: tok.to_string(),
-                };
-            }
-        }
-        if body.get("mfa").and_then(Value::as_bool).unwrap_or(false) {
-            if let Some(ticket) = body.get("ticket").and_then(Value::as_str) {
-                return DirectLoginResult::NeedsMfa {
-                    ticket: ticket.to_string(),
-                };
-            }
-        }
-        let msg = body
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("Login rejected (check credentials or CAPTCHA)");
-        DirectLoginResult::Failed {
-            error: format!("{status}: {msg}"),
-        }
+        self.post_auth_json("/auth/login", payload).await
     }
 
     pub async fn submit_mfa_totp(&self, ticket: &str, code: &str) -> DirectLoginResult {
-        let url = format!("{DISCORD_API_BASE}/auth/mfa/totp");
         let payload = json!({
             "code": code.trim(),
             "ticket": ticket,
             "login_source": Value::Null,
             "gift_code_sku_id": Value::Null
         });
-        let resp = match self
+        self.post_auth_json("/auth/mfa/totp", payload).await
+    }
+
+    pub async fn exchange_remote_auth_ticket(&self, ticket: &str) -> Result<String, RestError> {
+        let url = format!("{DISCORD_API_BASE}/users/@me/remote-auth/login");
+        let resp = self
             .client
             .post(url)
             .headers(self.base_headers(None))
-            .json(&payload)
+            .json(&json!({ "ticket": ticket }))
             .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                return DirectLoginResult::Failed {
-                    error: format!("Network error: {e}"),
-                }
-            }
-        };
+            .await?;
         let status = resp.status();
-        let body: Value = match resp.json().await {
-            Ok(v) => v,
-            Err(e) => {
-                return DirectLoginResult::Failed {
-                    error: format!("Invalid 2FA response ({status}): {e}"),
-                }
-            }
-        };
-        if let Some(tok) = body.get("token").and_then(Value::as_str) {
-            if !tok.is_empty() {
-                return DirectLoginResult::Success {
-                    token: tok.to_string(),
-                };
-            }
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(RestError::Api {
+                status: status.as_u16(),
+                message: txt,
+            });
         }
-        let msg = body
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("Invalid 2FA code");
-        DirectLoginResult::Failed {
-            error: format!("{status}: {msg}"),
+        let v: Value = resp.json().await?;
+        let enc = str_field(&v, "encrypted_token");
+        if enc.is_empty() {
+            return Err(RestError::Api {
+                status: 500,
+                message: "Missing encrypted_token".to_string(),
+            });
         }
+        Ok(enc)
     }
 
     pub async fn fetch_me(&self, token: &str) -> Result<UserSelf, RestError> {
@@ -325,6 +402,105 @@ impl DiscordRest {
         Ok(parse_message_value(&v, ""))
     }
 
+    /// Sends a Discord message with one or more file/image attachments via RFC 7578 multipart/form-data.
+    pub async fn send_message_with_attachments(
+        &self,
+        token: &str,
+        channel_id: &str,
+        content: &str,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> Result<Message, RestError> {
+        if files.is_empty() {
+            return self.send_message(token, channel_id, content).await;
+        }
+        let boundary = format!(
+            "----PotacordBoundary{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1)
+        );
+        let attachments_meta: Vec<Value> = files
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _))| json!({ "id": i, "filename": name }))
+            .collect();
+        let payload_json = json!({
+            "content": content,
+            "attachments": attachments_meta
+        })
+        .to_string();
+
+        let mut body = Vec::with_capacity(
+            payload_json.len() + files.iter().map(|(_, b)| b.len() + 256).sum::<usize>() + 128,
+        );
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n",
+        );
+        body.extend_from_slice(payload_json.as_bytes());
+        body.extend_from_slice(b"\r\n");
+
+        for (idx, (filename, data)) in files.into_iter().enumerate() {
+            let safe_name = filename.replace('"', "_").replace('\r', "").replace('\n', "");
+            let mime = guess_mime_type(&safe_name);
+            body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            body.extend_from_slice(
+                format!(
+                    "Content-Disposition: form-data; name=\"files[{idx}]\"; filename=\"{safe_name}\"\r\nContent-Type: {mime}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&data);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+        let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/messages");
+        let mut hdr = self.base_headers(Some(token));
+        let ct = format!("multipart/form-data; boundary={boundary}");
+        if let Ok(v) = HeaderValue::from_str(&ct) {
+            hdr.insert(CONTENT_TYPE, v);
+        }
+
+        let resp = self.client.post(url).headers(hdr).body(body).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(RestError::Api {
+                status: status.as_u16(),
+                message: txt,
+            });
+        }
+        let v: Value = resp.json().await?;
+        Ok(parse_message_value(&v, ""))
+    }
+
+    pub async fn fetch_trending_gifs(
+        &self,
+        token: &str,
+        locale: &str,
+    ) -> Result<Vec<GifItem>, RestError> {
+        let loc = if locale.is_empty() { "es" } else { locale };
+        let path = format!("/gifs/trending?media_format=gif&provider=tenor&locale={loc}&limit=24");
+        let v = self.get_json(token, &path).await?;
+        Ok(parse_gif_list(&v))
+    }
+
+    pub async fn search_gifs(
+        &self,
+        token: &str,
+        query: &str,
+        locale: &str,
+    ) -> Result<Vec<GifItem>, RestError> {
+        let loc = if locale.is_empty() { "es" } else { locale };
+        let q = url_encode(query.trim());
+        let path =
+            format!("/gifs/search?q={q}&media_format=gif&provider=tenor&locale={loc}&limit=24");
+        let v = self.get_json(token, &path).await?;
+        Ok(parse_gif_list(&v))
+    }
+
     pub async fn ring_dm_call(&self, token: &str, channel_id: &str) -> Result<(), RestError> {
         let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/call/ring");
         let payload = json!({ "recipients": Value::Null });
@@ -391,6 +567,80 @@ impl DiscordRest {
     }
 }
 
+pub fn guess_mime_type(filename: &str) -> &'static str {
+    let low = filename.to_ascii_lowercase();
+    if low.ends_with(".png") {
+        "image/png"
+    } else if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if low.ends_with(".gif") {
+        "image/gif"
+    } else if low.ends_with(".webp") {
+        "image/webp"
+    } else if low.ends_with(".mp4") {
+        "video/mp4"
+    } else if low.ends_with(".txt") || low.ends_with(".log") {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push('+');
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn parse_gif_list(v: &Value) -> Vec<GifItem> {
+    let arr = v
+        .as_array()
+        .or_else(|| v.get("gifs").and_then(Value::as_array));
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        let url = str_field(it, "url");
+        let src = str_field(it, "src");
+        let gif_src = str_field(it, "gif_src");
+        let send_url = if !url.is_empty() {
+            url
+        } else if !gif_src.is_empty() {
+            gif_src.clone()
+        } else {
+            src.clone()
+        };
+        let preview_url = if !gif_src.is_empty() {
+            gif_src
+        } else if !src.is_empty() {
+            src
+        } else {
+            send_url.clone()
+        };
+        if send_url.is_empty() {
+            continue;
+        }
+        out.push(GifItem {
+            id: str_field(it, "id"),
+            title: str_field(it, "title"),
+            url: send_url,
+            preview_url,
+            width: it.get("width").and_then(Value::as_u64).unwrap_or(200) as u32,
+            height: it.get("height").and_then(Value::as_u64).unwrap_or(150) as u32,
+        });
+    }
+    out
+}
+
 pub fn str_field(v: &Value, key: &str) -> String {
     v.get(key)
         .and_then(Value::as_str)
@@ -436,6 +686,55 @@ pub fn parse_message_value(item: &Value, default_guild_id: &str) -> Message {
             });
         }
     }
+    let mut embeds = Vec::new();
+    if let Some(arr) = item.get("embeds").and_then(Value::as_array) {
+        for emb in arr {
+            let img = emb.get("image").unwrap_or(&Value::Null);
+            let th = emb.get("thumbnail").unwrap_or(&Value::Null);
+            let img_url = str_field(img, "url");
+            let th_url = str_field(th, "url");
+            let w = img
+                .get("width")
+                .or_else(|| th.get("width"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            let h = img
+                .get("height")
+                .or_else(|| th.get("height"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            if !img_url.is_empty() || !th_url.is_empty() {
+                embeds.push(MessageEmbed {
+                    kind: str_field(emb, "type"),
+                    title: str_field(emb, "title"),
+                    url: str_field(emb, "url"),
+                    image_url: img_url,
+                    thumbnail_url: th_url,
+                    width: w,
+                    height: h,
+                });
+            }
+        }
+    }
+    let (reply_author, reply_preview) = if let Some(ref_msg) = item.get("referenced_message") {
+        let ra = ref_msg.get("author").unwrap_or(&Value::Null);
+        let rname = {
+            let rgn = str_field(ra, "global_name");
+            if !rgn.is_empty() {
+                rgn
+            } else {
+                str_field(ra, "username")
+            }
+        };
+        let rcontent = str_field(ref_msg, "content");
+        if !rname.is_empty() {
+            (Some(rname), Some(rcontent.chars().take(60).collect()))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
     let gid = {
         let g = str_field(item, "guild_id");
         if g.is_empty() {
@@ -454,5 +753,50 @@ pub fn parse_message_value(item: &Value, default_guild_id: &str) -> Message {
         content: str_field(item, "content"),
         timestamp: str_field(item, "timestamp"),
         attachments,
+        embeds,
+        reply_author,
+        reply_preview,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_embeds_and_reply_and_gifs() {
+        let msg_json = json!({
+            "id": "1",
+            "channel_id": "2",
+            "author": { "id": "3", "username": "alice", "global_name": "Alice" },
+            "content": "look",
+            "timestamp": "2026-12-31T01:02:03Z",
+            "embeds": [
+                {
+                    "type": "gifv",
+                    "url": "https://tenor.com/view/test-123",
+                    "thumbnail": { "url": "https://media.tenor.com/test.gif", "width": 320, "height": 180 }
+                }
+            ],
+            "referenced_message": {
+                "author": { "username": "bob" },
+                "content": "send a gif"
+            }
+        });
+        let m = parse_message_value(&msg_json, "");
+        assert_eq!(m.embeds.len(), 1);
+        assert_eq!(
+            m.embeds[0].best_image_url(),
+            Some("https://media.tenor.com/test.gif")
+        );
+        assert_eq!(m.reply_author.as_deref(), Some("bob"));
+        assert_eq!(m.reply_preview.as_deref(), Some("send a gif"));
+
+        let gifs_json = json!([
+            { "id": "g1", "title": "cat", "url": "https://tenor.com/cat", "gif_src": "https://media.tenor.com/cat.gif", "width": 220, "height": 180 }
+        ]);
+        let gifs = parse_gif_list(&gifs_json);
+        assert_eq!(gifs.len(), 1);
+        assert_eq!(gifs[0].preview_url, "https://media.tenor.com/cat.gif");
     }
 }

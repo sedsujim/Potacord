@@ -1,17 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod theme;
+mod tray;
+mod win_dialog;
 
 use eframe::egui::{
-    self, Align, Color32, ColorImage, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea,
-    Stroke, TextureHandle, TextureOptions, Vec2,
+    self, Align, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, Frame,
+    Layout, Margin, RichText, ScrollArea, Stroke, TextureHandle, TextureOptions, Vec2,
+    ViewportCommand,
 };
 use lru::LruCache;
 use potacord_core::gateway::spawn_gateway;
 use potacord_core::{
-    AppConfig, Channel, ChannelKind, ConnectionStatus, DirectLoginResult, DiscordRest,
-    GatewayCommand, GatewayEvent, GatewayHandle, GoLivePreset, Guild, Language, LiveStreamInfo,
-    Message, MetricsSampler, RuntimeMetrics, UiTheme, UserSelf, VoicePeer, VoiceStatus,
+    AppConfig, Channel, ChannelKind, ConnectionStatus, CustomEmoji, DirectLoginResult, DiscordRest,
+    GatewayCommand, GatewayEvent, GatewayHandle, GifItem, GoLivePreset, Guild, Language,
+    LiveStreamInfo, Message, MetricsSampler, QrAuthEvent, QrAuthHandle, RuntimeMetrics, UiTheme,
+    UserSelf, VoicePeer, VoiceStatus, spawn_discord_qr_auth, spawn_wifi_qr_auth,
 };
 use potacord_video::{
     EncoderBackend, StreamConnectParams, StreamEvent, StreamHandle, spawn_stream_engine,
@@ -20,15 +24,33 @@ use potacord_voice::audio::{list_input_devices, list_output_devices};
 use potacord_voice::engine::VoiceConnectParams;
 use potacord_voice::{VoiceCommand, VoiceEvent, VoiceHandle, spawn_voice_engine};
 use std::collections::{HashMap, HashSet};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
+use tray::{TrayEvent, TrayHandle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectedView {
     Dms,
     Guild(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginTab {
+    QrDiscord,
+    QrWifi,
+    Password,
+    Token,
+}
+
+#[derive(Debug, Clone)]
+struct PendingAttachment {
+    filename: String,
+    bytes: Vec<u8>,
 }
 
 enum UiAsyncEvent {
@@ -48,6 +70,12 @@ enum UiAsyncEvent {
         height: usize,
         rgba: Vec<u8>,
     },
+    ImageFailed {
+        url: String,
+    },
+    FilesPicked(Vec<PendingAttachment>),
+    GifsLoaded(Vec<GifItem>),
+    MessageSent(Message),
     StatusNotice {
         text: String,
         is_error: bool,
@@ -69,10 +97,54 @@ struct PendingStreamAuth {
     is_broadcast: bool,
 }
 
+struct LogWriter(Arc<Mutex<std::fs::File>>);
+
+impl Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut f) = self.0.lock() {
+            let _ = f.write(buf);
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Ok(mut f) = self.0.lock() {
+            let _ = f.flush();
+        }
+        Ok(())
+    }
+}
+
+const UNICODE_EMOJI_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Caras",
+        &[
+            "😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣", "😊", "😇", "🙂", "😉", "😍", "🥰",
+            "😘", "😎", "🤩", "🥳", "😏", "😒", "😞", "😢", "😭", "😤", "😠", "🤯", "😳", "🥺",
+            "🤔", "🤫", "🤭", "😴", "🤮", "🤡", "💀", "👻", "👽", "🤖",
+        ],
+    ),
+    (
+        "Reacciones",
+        &[
+            "👍", "👎", "👏", "🙌", "🙏", "🤝", "💪", "👌", "✌️", "🤞", "🤟", "👋", "🔥", "💯",
+            "⭐", "✨", "💥", "❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "💔", "🎉", "🎊", "🏆",
+            "🎮", "🎧", "🎙️", "📺", "🥔", "⚡", "🚀", "👀", "👑", "💎",
+        ],
+    ),
+];
+
 struct PotacordApp {
     rt: Arc<Runtime>,
     rest: DiscordRest,
     cfg: AppConfig,
+    img_sem: Arc<Semaphore>,
+    egui_ctx: egui::Context,
+
+    // System tray
+    tray: Option<TrayHandle>,
+    tray_rx: Option<std::sync::mpsc::Receiver<TrayEvent>>,
+    hidden_in_tray: bool,
+    force_quit: bool,
 
     // Event buses
     gw_tx: mpsc::Sender<GatewayEvent>,
@@ -86,6 +158,9 @@ struct PotacordApp {
     stream: Option<StreamHandle>,
     ui_tx: mpsc::Sender<UiAsyncEvent>,
     ui_rx: mpsc::Receiver<UiAsyncEvent>,
+    qr_tx: mpsc::Sender<QrAuthEvent>,
+    qr_rx: mpsc::Receiver<QrAuthEvent>,
+    qr_handle: Option<QrAuthHandle>,
 
     // Core Discord state
     gw_status: ConnectionStatus,
@@ -126,10 +201,16 @@ struct PotacordApp {
     pending_voice_server: Option<PendingVoiceServer>,
     pending_stream: HashMap<String, PendingStreamAuth>,
 
-    // Modals & forms
+    // Modals, pickers & forms
     show_login_modal: bool,
     show_settings_modal: bool,
-    login_tab_token: bool,
+    show_emoji_picker: bool,
+    show_gif_picker: bool,
+    login_tab: LoginTab,
+    qr_tex: Option<TextureHandle>,
+    qr_url: String,
+    qr_status: String,
+    qr_is_error: bool,
     login_email: String,
     login_password: String,
     login_mfa_ticket: String,
@@ -139,6 +220,11 @@ struct PotacordApp {
     login_is_error: bool,
     login_busy: bool,
     composer_text: String,
+    pending_attachments: Vec<PendingAttachment>,
+    gif_query: String,
+    gif_results: Vec<GifItem>,
+    gif_loading: bool,
+    emoji_filter: String,
     banner_text: String,
     banner_is_error: bool,
 
@@ -152,21 +238,33 @@ struct PotacordApp {
 }
 
 impl PotacordApp {
-    fn new(rt: Arc<Runtime>) -> Self {
+    fn new(rt: Arc<Runtime>, ctx: egui::Context) -> Self {
         let cfg = AppConfig::load();
         let rest = DiscordRest::new(cfg.desktop_user_agent.clone());
         let (gw_tx, gw_rx) = mpsc::channel(256);
         let (voice_tx, voice_rx) = mpsc::channel(128);
         let (stream_tx, stream_rx) = mpsc::channel(32);
         let (ui_tx, ui_rx) = mpsc::channel(128);
+        let (qr_tx, qr_rx) = mpsc::channel(32);
 
         let show_login_modal = cfg.token.trim().is_empty();
         let mic_muted = cfg.start_muted;
+
+        let (tray, tray_rx) = match TrayHandle::spawn(ctx.clone()) {
+            Some((h, r)) => (Some(h), Some(r)),
+            None => (None, None),
+        };
 
         let mut app = Self {
             rt,
             rest,
             cfg,
+            img_sem: Arc::new(Semaphore::new(2)),
+            egui_ctx: ctx,
+            tray,
+            tray_rx,
+            hidden_in_tray: false,
+            force_quit: false,
             gw_tx,
             gw_rx,
             gw: None,
@@ -178,6 +276,9 @@ impl PotacordApp {
             stream: None,
             ui_tx,
             ui_rx,
+            qr_tx,
+            qr_rx,
+            qr_handle: None,
             gw_status: ConnectionStatus::Disconnected,
             voice_status: VoiceStatus::Disconnected,
             dave_enabled: false,
@@ -213,7 +314,13 @@ impl PotacordApp {
             pending_stream: HashMap::new(),
             show_login_modal,
             show_settings_modal: false,
-            login_tab_token: false,
+            show_emoji_picker: false,
+            show_gif_picker: false,
+            login_tab: LoginTab::QrDiscord,
+            qr_tex: None,
+            qr_url: String::new(),
+            qr_status: String::new(),
+            qr_is_error: false,
             login_email: String::new(),
             login_password: String::new(),
             login_mfa_ticket: String::new(),
@@ -223,15 +330,22 @@ impl PotacordApp {
             login_is_error: false,
             login_busy: false,
             composer_text: String::new(),
+            pending_attachments: Vec::new(),
+            gif_query: String::new(),
+            gif_results: Vec::new(),
+            gif_loading: false,
+            emoji_filter: String::new(),
             banner_text: String::new(),
             banner_is_error: false,
-            tex_cache: LruCache::new(NonZeroUsize::new(96).unwrap()),
+            tex_cache: LruCache::new(NonZeroUsize::new(128).unwrap()),
             tex_inflight: HashSet::new(),
             metrics_sampler: MetricsSampler::new(),
             metrics: RuntimeMetrics::default(),
         };
 
-        if !app.cfg.token.trim().is_empty() {
+        if show_login_modal {
+            app.start_qr_flow(LoginTab::QrDiscord);
+        } else {
             app.connect_gateway();
         }
         app
@@ -239,6 +353,39 @@ impl PotacordApp {
 
     fn es(&self) -> bool {
         self.cfg.language == Language::Es
+    }
+
+    fn start_qr_flow(&mut self, tab: LoginTab) {
+        self.stop_qr_flow();
+        self.login_tab = tab;
+        self.qr_tex = None;
+        self.qr_url.clear();
+        self.qr_is_error = false;
+        self.qr_status = if self.es() {
+            "Conectando...".to_string()
+        } else {
+            "Connecting...".to_string()
+        };
+        let _guard = self.rt.enter();
+        match tab {
+            LoginTab::QrDiscord => {
+                self.qr_handle = Some(spawn_discord_qr_auth(
+                    self.rest.clone(),
+                    self.cfg.desktop_user_agent.clone(),
+                    self.qr_tx.clone(),
+                ));
+            }
+            LoginTab::QrWifi => {
+                self.qr_handle = Some(spawn_wifi_qr_auth(self.qr_tx.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    fn stop_qr_flow(&mut self) {
+        if let Some(mut h) = self.qr_handle.take() {
+            h.cancel();
+        }
     }
 
     fn connect_gateway(&mut self) {
@@ -258,6 +405,7 @@ impl PotacordApp {
     }
 
     fn apply_new_token(&mut self, token: String) {
+        self.stop_qr_flow();
         self.cfg.token = token.trim().to_string();
         let _ = self.cfg.save();
         self.show_login_modal = false;
@@ -265,6 +413,8 @@ impl PotacordApp {
         self.login_mfa_ticket.clear();
         self.login_mfa_code.clear();
         self.login_status.clear();
+        self.qr_tex = None;
+        self.qr_status.clear();
         self.connect_gateway();
     }
 
@@ -276,8 +426,14 @@ impl PotacordApp {
         let url_owned = url.to_string();
         let rest = self.rest.clone();
         let tx = self.ui_tx.clone();
+        let sem = Arc::clone(&self.img_sem);
+        let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
-            if let Ok(bytes) = rest.fetch_bytes(&url_owned, 2 * 1024 * 1024).await {
+            let Ok(_permit) = sem.acquire().await else {
+                let _ = tx.send(UiAsyncEvent::ImageFailed { url: url_owned }).await;
+                return;
+            };
+            let ok = if let Ok(bytes) = rest.fetch_bytes(&url_owned, 4 * 1024 * 1024).await {
                 if let Ok(img) = image::load_from_memory(&bytes) {
                     let thumb = if img.width() > 512 || img.height() > 512 {
                         img.thumbnail(512, 512)
@@ -288,14 +444,23 @@ impl PotacordApp {
                     let (w, h) = rgba.dimensions();
                     let _ = tx
                         .send(UiAsyncEvent::ImageLoaded {
-                            url: url_owned,
+                            url: url_owned.clone(),
                             width: w as usize,
                             height: h as usize,
                             rgba: rgba.into_raw(),
                         })
                         .await;
+                    true
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            if !ok {
+                let _ = tx.send(UiAsyncEvent::ImageFailed { url: url_owned }).await;
             }
+            ctx.request_repaint();
         });
     }
 
@@ -315,6 +480,7 @@ impl PotacordApp {
         let gid = ch.guild_id.clone();
         let rest = self.rest.clone();
         let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
         self.rt.spawn(async move {
             if let Ok(msgs) = rest.fetch_messages(&token, &cid, &gid, 50).await {
                 let _ = tx
@@ -323,13 +489,51 @@ impl PotacordApp {
                         messages: msgs,
                     })
                     .await;
+                ctx.request_repaint();
             }
+        });
+    }
+
+    fn send_text_content(&mut self, content: String) {
+        if content.trim().is_empty() || self.active_channel_id.is_empty() {
+            return;
+        }
+        let token = self.cfg.token.clone();
+        let cid = self.active_channel_id.clone();
+        let rest = self.rest.clone();
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let es = self.es();
+        self.rt.spawn(async move {
+            match rest.send_message(&token, &cid, &content).await {
+                Ok(msg) => {
+                    let _ = tx.send(UiAsyncEvent::MessageSent(msg)).await;
+                }
+                Err(e) => {
+                    let _ = tx
+                        .send(UiAsyncEvent::StatusNotice {
+                            text: if es {
+                                format!("Error enviando mensaje: {e}")
+                            } else {
+                                format!("Failed to send message: {e}")
+                            },
+                            is_error: true,
+                        })
+                        .await;
+                }
+            }
+            ctx.request_repaint();
         });
     }
 
     fn send_current_message(&mut self) {
         let content = self.composer_text.trim().to_string();
-        if content.is_empty() || self.active_channel_id.is_empty() {
+        let files: Vec<(String, Vec<u8>)> = self
+            .pending_attachments
+            .drain(..)
+            .map(|a| (a.filename, a.bytes))
+            .collect();
+        if (content.is_empty() && files.is_empty()) || self.active_channel_id.is_empty() {
             return;
         }
         self.composer_text.clear();
@@ -337,20 +541,113 @@ impl PotacordApp {
         let cid = self.active_channel_id.clone();
         let rest = self.rest.clone();
         let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
         let es = self.es();
         self.rt.spawn(async move {
-            if let Err(e) = rest.send_message(&token, &cid, &content).await {
-                let _ = tx
-                    .send(UiAsyncEvent::StatusNotice {
-                        text: if es {
-                            format!("Error enviando mensaje: {e}")
-                        } else {
-                            format!("Failed to send message: {e}")
-                        },
-                        is_error: true,
-                    })
-                    .await;
+            let res = if files.is_empty() {
+                rest.send_message(&token, &cid, &content).await
+            } else {
+                rest.send_message_with_attachments(&token, &cid, &content, files)
+                    .await
+            };
+            match res {
+                Ok(msg) => {
+                    let _ = tx.send(UiAsyncEvent::MessageSent(msg)).await;
+                }
+                Err(e) => {
+                    let _ = tx
+                        .send(UiAsyncEvent::StatusNotice {
+                            text: if es {
+                                format!("Error enviando mensaje: {e}")
+                            } else {
+                                format!("Failed to send message: {e}")
+                            },
+                            is_error: true,
+                        })
+                        .await;
+                }
             }
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_file_picker(&mut self) {
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let paths = win_dialog::pick_files_to_upload();
+            if paths.is_empty() {
+                return;
+            }
+            let picked = read_paths_to_attachments(paths);
+            if !picked.is_empty() {
+                let _ = tx.blocking_send(UiAsyncEvent::FilesPicked(picked));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn try_paste_clipboard_image(&mut self) {
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let Ok(mut cb) = arboard::Clipboard::new() else {
+                return;
+            };
+            let Ok(img) = cb.get_image() else {
+                return;
+            };
+            let Some(rgba) =
+                image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
+            else {
+                return;
+            };
+            let mut png = Vec::new();
+            if image::DynamicImage::ImageRgba8(rgba)
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .is_ok()
+            {
+                let name = format!("paste_{}.png", now_ms());
+                let _ = tx.blocking_send(UiAsyncEvent::FilesPicked(vec![PendingAttachment {
+                    filename: name,
+                    bytes: png,
+                }]));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn load_gifs(&mut self, query: String) {
+        if self.gif_loading || self.cfg.token.trim().is_empty() {
+            return;
+        }
+        self.gif_loading = true;
+        let rest = self.rest.clone();
+        let token = self.cfg.token.clone();
+        let locale = if self.es() { "es" } else { "en" };
+        let tx = self.ui_tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.rt.spawn(async move {
+            let res = if query.trim().is_empty() {
+                rest.fetch_trending_gifs(&token, locale).await
+            } else {
+                rest.search_gifs(&token, &query, locale).await
+            };
+            match res {
+                Ok(list) => {
+                    let _ = tx.send(UiAsyncEvent::GifsLoaded(list)).await;
+                }
+                Err(e) => {
+                    let _ = tx.send(UiAsyncEvent::GifsLoaded(Vec::new())).await;
+                    let _ = tx
+                        .send(UiAsyncEvent::StatusNotice {
+                            text: format!("GIF error: {e}"),
+                            is_error: true,
+                        })
+                        .await;
+                }
+            }
+            ctx.request_repaint();
         });
     }
 
@@ -562,8 +859,101 @@ impl PotacordApp {
         self.stream = Some(spawn_stream_engine(params, self.stream_tx.clone()));
     }
 
+    fn all_custom_emojis(&self) -> Vec<CustomEmoji> {
+        let mut out = Vec::new();
+        for g in &self.guilds {
+            for e in &g.emojis {
+                out.push(e.clone());
+                if out.len() >= 120 {
+                    return out;
+                }
+            }
+        }
+        out
+    }
+
     fn drain_events(&mut self, ctx: &egui::Context) -> bool {
         let mut dirty = false;
+
+        // Tray events
+        let mut tray_actions = Vec::new();
+        if let Some(rx) = &self.tray_rx {
+            while let Ok(ev) = rx.try_recv() {
+                tray_actions.push(ev);
+            }
+        }
+        for ev in tray_actions {
+            dirty = true;
+            match ev {
+                TrayEvent::Restore => {
+                    self.hidden_in_tray = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayEvent::ToggleMute => {
+                    self.mic_muted = !self.mic_muted;
+                    if let Some(v) = &self.voice {
+                        v.try_send(VoiceCommand::SetMuted(self.mic_muted));
+                    }
+                }
+                TrayEvent::ToggleDeafen => {
+                    self.deafened = !self.deafened;
+                    if let Some(v) = &self.voice {
+                        v.try_send(VoiceCommand::SetDeafen(self.deafened));
+                    }
+                }
+                TrayEvent::LeaveVoice => {
+                    self.leave_voice();
+                }
+                TrayEvent::Quit => {
+                    self.force_quit = true;
+                    self.leave_voice();
+                    if let Some(gw) = self.gw.take() {
+                        gw.try_send(GatewayCommand::Shutdown);
+                    }
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+
+        // QR auth events
+        while let Ok(ev) = self.qr_rx.try_recv() {
+            dirty = true;
+            match ev {
+                QrAuthEvent::QrReady {
+                    url,
+                    size,
+                    modules,
+                    status,
+                } => {
+                    self.qr_url = url;
+                    self.qr_status = status;
+                    self.qr_is_error = false;
+                    let tex = build_qr_texture(ctx, size, &modules);
+                    self.qr_tex = Some(tex);
+                }
+                QrAuthEvent::Scanned { username } => {
+                    self.qr_status = if self.es() {
+                        format!("Escaneado por @{username} — confirma en tu teléfono!")
+                    } else {
+                        format!("Scanned by @{username} — confirm on your phone!")
+                    };
+                    self.qr_is_error = false;
+                }
+                QrAuthEvent::Status(s) => {
+                    self.qr_status = s;
+                    self.qr_is_error = false;
+                }
+                QrAuthEvent::Success { token } => {
+                    self.apply_new_token(token);
+                }
+                QrAuthEvent::Error(e) => {
+                    self.qr_status = e;
+                    self.qr_is_error = true;
+                }
+            }
+        }
 
         while let Ok(ev) = self.gw_rx.try_recv() {
             dirty = true;
@@ -581,7 +971,6 @@ impl PotacordApp {
                             self.select_channel(&first_dm);
                         }
                     }
-                    // Refresh DM & Group DM list freshly via REST just like PSCordia v1.6.x.
                     let token = self.cfg.token.clone();
                     let rest = self.rest.clone();
                     let tx = self.ui_tx.clone();
@@ -799,6 +1188,26 @@ impl PotacordApp {
                     let tex = ctx.load_texture(&url, img, TextureOptions::LINEAR);
                     self.tex_cache.put(url, tex);
                 }
+                UiAsyncEvent::ImageFailed { url } => {
+                    self.tex_inflight.remove(&url);
+                }
+                UiAsyncEvent::FilesPicked(mut files) => {
+                    for f in files.drain(..) {
+                        if self.pending_attachments.len() < 10 {
+                            self.pending_attachments.push(f);
+                        }
+                    }
+                }
+                UiAsyncEvent::GifsLoaded(list) => {
+                    self.gif_loading = false;
+                    self.gif_results = list;
+                }
+                UiAsyncEvent::MessageSent(msg) => {
+                    let entry = self.messages.entry(msg.channel_id.clone()).or_default();
+                    if !entry.iter().any(|m| m.id == msg.id) {
+                        entry.push(msg);
+                    }
+                }
                 UiAsyncEvent::StatusNotice { text, is_error } => {
                     self.banner_text = text;
                     self.banner_is_error = is_error;
@@ -816,8 +1225,55 @@ impl PotacordApp {
             }
         }
 
+        if let Some(t) = &self.tray {
+            t.sync_state(
+                self.mic_muted,
+                self.deafened,
+                !self.active_voice_channel_id.is_empty(),
+            );
+        }
+
         dirty
     }
+}
+
+fn read_paths_to_attachments(paths: Vec<PathBuf>) -> Vec<PendingAttachment> {
+    let mut out = Vec::new();
+    for p in paths.into_iter().take(10) {
+        if let Ok(meta) = std::fs::metadata(&p) {
+            if meta.len() > 25 * 1024 * 1024 {
+                continue;
+            }
+        }
+        if let Ok(bytes) = std::fs::read(&p) {
+            let filename = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file.bin")
+                .to_string();
+            out.push(PendingAttachment { filename, bytes });
+        }
+    }
+    out
+}
+
+fn build_qr_texture(ctx: &egui::Context, size: usize, modules: &[bool]) -> TextureHandle {
+    let quiet = 4usize;
+    let total = size + quiet * 2;
+    let mut rgba = vec![255u8; total * total * 4];
+    for y in 0..size {
+        for x in 0..size {
+            if modules.get(y * size + x).copied().unwrap_or(false) {
+                let idx = ((y + quiet) * total + (x + quiet)) * 4;
+                rgba[idx] = 17;
+                rgba[idx + 1] = 19;
+                rgba[idx + 2] = 26;
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+    let img = ColorImage::from_rgba_unmultiplied([total, total], &rgba);
+    ctx.load_texture("potacord_qr", img, TextureOptions::NEAREST)
 }
 
 fn now_ms() -> u64 {
@@ -827,30 +1283,112 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Parses inline custom Discord emojis `<:name:id>` and `<a:name:id>`.
+enum TextSpan {
+    Text(String),
+    Emoji { id: String, animated: bool },
+}
+
+fn parse_inline_emojis(input: &str) -> Vec<TextSpan> {
+    let mut out = Vec::new();
+    let mut rest = input;
+    while let Some(start) = rest.find('<') {
+        if start > 0 {
+            out.push(TextSpan::Text(rest[..start].to_string()));
+        }
+        let after = &rest[start..];
+        if let Some(end) = after.find('>') {
+            let inner = &after[1..end];
+            let (animated, body) = if let Some(b) = inner.strip_prefix("a:") {
+                (true, b)
+            } else if let Some(b) = inner.strip_prefix(':') {
+                (false, b)
+            } else {
+                (false, "")
+            };
+            if let Some((_name, id)) = body.split_once(':') {
+                if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                    out.push(TextSpan::Emoji {
+                        id: id.to_string(),
+                        animated,
+                    });
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+            out.push(TextSpan::Text(after[..=end].to_string()));
+            rest = &after[end + 1..];
+        } else {
+            out.push(TextSpan::Text(after.to_string()));
+            rest = "";
+        }
+    }
+    if !rest.is_empty() {
+        out.push(TextSpan::Text(rest.to_string()));
+    }
+    out
+}
+
 impl eframe::App for PotacordApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Minimize to system tray on [X] close so calls stay alive in the background!
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.cfg.minimize_to_tray && !self.force_quit && self.tray.is_some() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                self.hidden_in_tray = true;
+            }
+        }
+
+        // Handle dropped files anywhere on the window.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() && !self.active_channel_id.is_empty() {
+            let tx = self.ui_tx.clone();
+            let ctx_c = ctx.clone();
+            std::thread::spawn(move || {
+                let picked = read_paths_to_attachments(dropped);
+                if !picked.is_empty() {
+                    let _ = tx.blocking_send(UiAsyncEvent::FilesPicked(picked));
+                    ctx_c.request_repaint();
+                }
+            });
+        }
+
+        // Handle Ctrl+V paste of clipboard image (only when not in login modal).
+        if !self.show_login_modal && !self.active_channel_id.is_empty() {
+            let ctrl_v = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V));
+            if ctrl_v {
+                self.try_paste_clipboard_image();
+            }
+        }
+
         let dirty = self.drain_events(ctx);
-        let prev_ram = self.metrics.ram_mb;
-        let prev_cpu = self.metrics.cpu_percent;
+
+        // When hidden in tray: do NOT schedule periodic repaints -> ~0% UI/GPU CPU!
+        if self.hidden_in_tray {
+            return;
+        }
+
         self.metrics = self.metrics_sampler.poll();
 
-        // Event-driven repaint: sleep 1s when idle, wake fast only during calls/streams.
         if self.watching_stream {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         } else if self.voice_status == VoiceStatus::Connected || dirty {
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
-        } else if (self.metrics.ram_mb - prev_ram).abs() > 0.1
-            || (self.metrics.cpu_percent - prev_cpu).abs() > 0.1
-        {
-            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            ctx.request_repaint_after(std::time::Duration::from_millis(180));
         } else {
-            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
         }
 
         let pal = theme::palette_for(self.cfg.theme);
         let es = self.es();
 
-        // Top bar with DAVE E2EE status + live RAM/CPU pills + Settings button
+        // Top bar
         egui::TopBottomPanel::top("top_bar")
             .exact_height(46.0)
             .frame(Frame::new().fill(pal.rail).inner_margin(Margin::symmetric(12, 6)))
@@ -863,15 +1401,16 @@ impl eframe::App for PotacordApp {
                             .color(pal.accent),
                     );
                     ui.separator();
-                    let header_title = if self.voice_stage_open && !self.active_voice_channel_id.is_empty() {
-                        format!("🔊 {}", self.active_channel_name)
-                    } else if self.active_is_dm && !self.active_channel_name.is_empty() {
-                        format!("@ {}", self.active_channel_name)
-                    } else if !self.active_channel_name.is_empty() {
-                        format!("# {}", self.active_channel_name)
-                    } else {
-                        "Discord".to_string()
-                    };
+                    let header_title =
+                        if self.voice_stage_open && !self.active_voice_channel_id.is_empty() {
+                            format!("🔊 {}", self.active_channel_name)
+                        } else if self.active_is_dm && !self.active_channel_name.is_empty() {
+                            format!("@ {}", self.active_channel_name)
+                        } else if !self.active_channel_name.is_empty() {
+                            format!("# {}", self.active_channel_name)
+                        } else {
+                            "Discord".to_string()
+                        };
                     ui.label(RichText::new(header_title).strong().color(pal.text));
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -881,15 +1420,29 @@ impl eframe::App for PotacordApp {
                         {
                             self.show_settings_modal = !self.show_settings_modal;
                         }
-                        if ui.button(RichText::new(if es { "Cuenta" } else { "Login" }).color(pal.muted)).clicked() {
+                        if ui
+                            .button(RichText::new(if es { "Cuenta" } else { "Login" }).color(pal.muted))
+                            .clicked()
+                        {
                             self.show_login_modal = true;
+                            if matches!(self.login_tab, LoginTab::QrDiscord | LoginTab::QrWifi) {
+                                self.start_qr_flow(self.login_tab);
+                            }
                         }
                         ui.separator();
                         pill(
                             ui,
                             &format!("CPU {:.1}%", self.metrics.cpu_percent),
-                            if self.metrics.cpu_percent < 2.0 { pal.green } else { pal.yellow },
-                            if self.metrics.cpu_percent < 2.0 { pal.green_soft } else { pal.card },
+                            if self.metrics.cpu_percent < 2.0 {
+                                pal.green
+                            } else {
+                                pal.yellow
+                            },
+                            if self.metrics.cpu_percent < 2.0 {
+                                pal.green_soft
+                            } else {
+                                pal.card
+                            },
                         );
                         pill(
                             ui,
@@ -929,12 +1482,11 @@ impl eframe::App for PotacordApp {
                 ScrollArea::vertical().show(ui, |ui| {
                     ui.vertical_centered(|ui| {
                         let dm_sel = self.selected_view == SelectedView::Dms;
-                        let dm_btn = egui::Button::new(
-                            RichText::new("DM").strong().color(pal.text),
-                        )
-                        .min_size(Vec2::new(48.0, 48.0))
-                        .corner_radius(CornerRadius::same(if dm_sel { 12 } else { 24 }))
-                        .fill(if dm_sel { pal.accent } else { pal.card });
+                        let dm_btn =
+                            egui::Button::new(RichText::new("DM").strong().color(pal.text))
+                                .min_size(Vec2::new(48.0, 48.0))
+                                .corner_radius(CornerRadius::same(if dm_sel { 12 } else { 24 }))
+                                .fill(if dm_sel { pal.accent } else { pal.card });
                         if ui.add(dm_btn).clicked() {
                             self.selected_view = SelectedView::Dms;
                         }
@@ -950,11 +1502,16 @@ impl eframe::App for PotacordApp {
                                 .filter_map(|w| w.chars().next())
                                 .take(2)
                                 .collect();
-                            let lbl = if initials.is_empty() { "G".to_string() } else { initials };
-                            let btn = egui::Button::new(RichText::new(lbl).strong().color(pal.text))
-                                .min_size(Vec2::new(48.0, 48.0))
-                                .corner_radius(CornerRadius::same(if is_sel { 12 } else { 24 }))
-                                .fill(if is_sel { pal.accent } else { pal.card });
+                            let lbl = if initials.is_empty() {
+                                "G".to_string()
+                            } else {
+                                initials
+                            };
+                            let btn =
+                                egui::Button::new(RichText::new(lbl).strong().color(pal.text))
+                                    .min_size(Vec2::new(48.0, 48.0))
+                                    .corner_radius(CornerRadius::same(if is_sel { 12 } else { 24 }))
+                                    .fill(if is_sel { pal.accent } else { pal.card });
                             if ui.add(btn).on_hover_text(&self.guilds[idx].name).clicked() {
                                 self.selected_view = SelectedView::Guild(idx);
                                 if self.guilds[idx].channels.is_empty() {
@@ -963,8 +1520,15 @@ impl eframe::App for PotacordApp {
                                     let rest = self.rest.clone();
                                     let tx = self.ui_tx.clone();
                                     self.rt.spawn(async move {
-                                        if let Ok(chs) = rest.fetch_guild_channels(&token, &gid).await {
-                                            let _ = tx.send(UiAsyncEvent::GuildChannelsLoaded { guild_id: gid, channels: chs }).await;
+                                        if let Ok(chs) =
+                                            rest.fetch_guild_channels(&token, &gid).await
+                                        {
+                                            let _ = tx
+                                                .send(UiAsyncEvent::GuildChannelsLoaded {
+                                                    guild_id: gid,
+                                                    channels: chs,
+                                                })
+                                                .await;
                                         }
                                     });
                                 }
@@ -975,16 +1539,23 @@ impl eframe::App for PotacordApp {
                 });
             });
 
-        // Second column: Channels / DMs + Group DMs + bottom voice bar
+        // Second column: Channels / DMs + voice peer presence + bottom voice dock
         egui::SidePanel::left("channel_list")
-            .exact_width(240.0)
+            .exact_width(248.0)
             .resizable(false)
             .frame(Frame::new().fill(pal.sidebar).inner_margin(Margin::symmetric(8, 8)))
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
                     let title = match self.selected_view {
-                        SelectedView::Dms => if es { "Mensajes Directos" } else { "Direct Messages" }.to_string(),
-                        SelectedView::Guild(i) => self.guilds.get(i).map(|g| g.name.clone()).unwrap_or_default(),
+                        SelectedView::Dms => if es {
+                            "Mensajes Directos"
+                        } else {
+                            "Direct Messages"
+                        }
+                        .to_string(),
+                        SelectedView::Guild(i) => {
+                            self.guilds.get(i).map(|g| g.name.clone()).unwrap_or_default()
+                        }
                     };
                     ui.label(RichText::new(title).strong().size(15.0).color(pal.text));
                     ui.separator();
@@ -995,11 +1566,23 @@ impl eframe::App for PotacordApp {
                         match self.selected_view {
                             SelectedView::Dms => {
                                 for dm in &self.dms {
-                                    let sel = dm.id == self.active_channel_id && !self.voice_stage_open;
-                                    let badge = if dm.kind == ChannelKind::GroupDm { "[GRP] " } else { "@ " };
+                                    let sel =
+                                        dm.id == self.active_channel_id && !self.voice_stage_open;
+                                    let badge = if dm.kind == ChannelKind::GroupDm {
+                                        "👥 "
+                                    } else {
+                                        "@ "
+                                    };
                                     let text = format!("{badge}{}", dm.name);
                                     if ui
-                                        .selectable_label(sel, RichText::new(text).color(if sel { pal.text } else { pal.muted }))
+                                        .selectable_label(
+                                            sel,
+                                            RichText::new(text).color(if sel {
+                                                pal.text
+                                            } else {
+                                                pal.muted
+                                            }),
+                                        )
                                         .clicked()
                                     {
                                         clicked_ch = Some(dm.clone());
@@ -1012,12 +1595,25 @@ impl eframe::App for PotacordApp {
                                         match ch.kind {
                                             ChannelKind::Category => {
                                                 ui.add_space(6.0);
-                                                ui.label(RichText::new(ch.name.to_uppercase()).small().color(pal.muted));
+                                                ui.label(
+                                                    RichText::new(ch.name.to_uppercase())
+                                                        .small()
+                                                        .color(pal.muted),
+                                                );
                                             }
                                             ChannelKind::Text => {
-                                                let sel = ch.id == self.active_channel_id && !self.voice_stage_open;
+                                                let sel = ch.id == self.active_channel_id
+                                                    && !self.voice_stage_open;
                                                 if ui
-                                                    .selectable_label(sel, RichText::new(format!("# {}", ch.name)).color(if sel { pal.text } else { pal.muted }))
+                                                    .selectable_label(
+                                                        sel,
+                                                        RichText::new(format!("# {}", ch.name))
+                                                            .color(if sel {
+                                                                pal.text
+                                                            } else {
+                                                                pal.muted
+                                                            }),
+                                                    )
                                                     .clicked()
                                                 {
                                                     clicked_ch = Some(ch.clone());
@@ -1026,10 +1622,51 @@ impl eframe::App for PotacordApp {
                                             ChannelKind::Voice => {
                                                 let in_vc = ch.id == self.active_voice_channel_id;
                                                 if ui
-                                                    .selectable_label(in_vc, RichText::new(format!("🔊 {}", ch.name)).color(if in_vc { pal.green } else { pal.muted }))
+                                                    .selectable_label(
+                                                        in_vc,
+                                                        RichText::new(format!("🔊 {}", ch.name))
+                                                            .color(if in_vc {
+                                                                pal.green
+                                                            } else {
+                                                                pal.muted
+                                                            }),
+                                                    )
                                                     .clicked()
                                                 {
                                                     clicked_ch = Some(ch.clone());
+                                                }
+                                                // Show connected peers indented under voice channel!
+                                                let vc_peers: Vec<&VoicePeer> = self
+                                                    .voice_peers
+                                                    .values()
+                                                    .filter(|p| p.channel_id == ch.id)
+                                                    .collect();
+                                                for peer in vc_peers {
+                                                    let is_live = self.streams.iter().any(|s| {
+                                                        s.channel_id == ch.id
+                                                            && s.owner_user_id == peer.user_id
+                                                    });
+                                                    ui.horizontal(|ui| {
+                                                        ui.add_space(18.0);
+                                                        let dot = if peer.speaking {
+                                                            pal.green
+                                                        } else {
+                                                            pal.muted
+                                                        };
+                                                        ui.label(RichText::new("●").small().color(dot));
+                                                        ui.label(
+                                                            RichText::new(&peer.display_name)
+                                                                .small()
+                                                                .color(if peer.speaking {
+                                                                    pal.text
+                                                                } else {
+                                                                    pal.muted
+                                                                }),
+                                                        );
+                                                        if is_live {
+                                                            pill(ui, "LIVE", pal.red, pal.red_soft);
+                                                        }
+                                                    });
                                                 }
                                             }
                                             _ => {}
@@ -1053,7 +1690,7 @@ impl eframe::App for PotacordApp {
                                 VoiceStatus::Disconnected => "VC OFF",
                             };
                             ui.label(RichText::new(vlbl).small().strong().color(pal.green));
-                            if ui.small_button(if es { "Stage" } else { "Stage" }).clicked() {
+                            if ui.small_button("Stage").clicked() {
                                 self.voice_stage_open = true;
                             }
                             if ui.small_button(if es { "Colgar" } else { "Leave" }).clicked() {
@@ -1084,32 +1721,48 @@ impl eframe::App for PotacordApp {
                             }
                         });
                     });
-                    // Self TX meter
                     let meter = (self.self_rms * 8.0).clamp(0.0, 1.0);
                     let bar = egui::ProgressBar::new(meter)
                         .desired_height(5.0)
-                        .fill(if self.self_speaking { pal.green } else { pal.accent });
+                        .fill(if self.self_speaking {
+                            pal.green
+                        } else {
+                            pal.accent
+                        });
                     ui.add(bar);
                 });
             });
 
-        // Main panel: Chat OR Voice Stage Grid + Watch Stream / Go Live
+        // Main panel
         egui::CentralPanel::default()
             .frame(Frame::new().fill(pal.bg).inner_margin(Margin::symmetric(14, 10)))
             .show(ctx, |ui| {
                 if !self.banner_text.is_empty() {
-                    let bfg = if self.banner_is_error { pal.red } else { pal.green };
-                    let bbg = if self.banner_is_error { pal.red_soft } else { pal.green_soft };
-                    Frame::new().fill(bbg).stroke(Stroke::new(1.0_f32, bfg)).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&self.banner_text).color(bfg));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("×").clicked() {
-                                    self.banner_text.clear();
-                                }
+                    let bfg = if self.banner_is_error {
+                        pal.red
+                    } else {
+                        pal.green
+                    };
+                    let bbg = if self.banner_is_error {
+                        pal.red_soft
+                    } else {
+                        pal.green_soft
+                    };
+                    Frame::new()
+                        .fill(bbg)
+                        .stroke(Stroke::new(1.0_f32, bfg))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&self.banner_text).color(bfg));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("×").clicked() {
+                                        self.banner_text.clear();
+                                    }
+                                });
                             });
                         });
-                    });
                     ui.add_space(6.0);
                 }
 
@@ -1120,6 +1773,12 @@ impl eframe::App for PotacordApp {
                 }
             });
 
+        if self.show_emoji_picker {
+            self.render_emoji_picker(ctx, &pal, es);
+        }
+        if self.show_gif_picker {
+            self.render_gif_picker(ctx, &pal, es);
+        }
         if self.show_settings_modal {
             self.render_settings_modal(ctx, &pal, es);
         }
@@ -1147,11 +1806,13 @@ impl PotacordApp {
             return;
         }
 
-        // Action row for DM voice call
         if self.active_is_dm {
             ui.horizontal(|ui| {
                 if ui
-                    .button(RichText::new(if es { "📞 Llamar DM" } else { "📞 Call DM" }).color(pal.green))
+                    .button(
+                        RichText::new(if es { "📞 Llamar DM" } else { "📞 Call DM" })
+                            .color(pal.green),
+                    )
                     .clicked()
                 {
                     let name = self.active_channel_name.clone();
@@ -1163,12 +1824,27 @@ impl PotacordApp {
 
         let msgs = self.messages.get(&cid).cloned().unwrap_or_default();
         let mut urls_to_fetch = Vec::new();
-        let scroll_h = (ui.available_height() - 46.0).max(80.0);
+        let attach_bar_h = if self.pending_attachments.is_empty() {
+            0.0
+        } else {
+            34.0
+        };
+        let scroll_h = (ui.available_height() - 50.0 - attach_bar_h).max(80.0);
         ScrollArea::vertical()
             .stick_to_bottom(true)
             .max_height(scroll_h)
             .show(ui, |ui| {
                 for m in &msgs {
+                    if let (Some(ra), Some(rp)) = (&m.reply_author, &m.reply_preview) {
+                        ui.horizontal(|ui| {
+                            ui.add_space(42.0);
+                            ui.label(
+                                RichText::new(format!("↳ @{ra}: {rp}"))
+                                    .small()
+                                    .color(pal.muted),
+                            );
+                        });
+                    }
                     ui.horizontal_top(|ui| {
                         if let Some(av) = m.author_avatar_url(64) {
                             if let Some(tex) = self.tex_cache.get(&av) {
@@ -1190,24 +1866,87 @@ impl PotacordApp {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&m.author_name).strong().color(pal.text));
                                 if m.timestamp.len() >= 16 {
-                                    ui.label(RichText::new(&m.timestamp[11..16]).small().color(pal.muted));
+                                    ui.label(
+                                        RichText::new(&m.timestamp[11..16])
+                                            .small()
+                                            .color(pal.muted),
+                                    );
                                 }
                             });
                             if !m.content.is_empty() {
-                                ui.label(RichText::new(&m.content).color(pal.text));
+                                let spans = parse_inline_emojis(&m.content);
+                                let has_custom =
+                                    spans.iter().any(|s| matches!(s, TextSpan::Emoji { .. }));
+                                if !has_custom {
+                                    ui.label(RichText::new(&m.content).color(pal.text));
+                                } else {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for sp in spans {
+                                            match sp {
+                                                TextSpan::Text(t) => {
+                                                    ui.label(RichText::new(t).color(pal.text));
+                                                }
+                                                TextSpan::Emoji { id, animated } => {
+                                                    let ext = if animated { "gif" } else { "png" };
+                                                    let url = format!(
+                                                        "https://cdn.discordapp.com/emojis/{id}.{ext}?size=48"
+                                                    );
+                                                    if let Some(tex) = self.tex_cache.get(&url) {
+                                                        ui.image((tex.id(), Vec2::new(22.0, 22.0)));
+                                                    } else {
+                                                        urls_to_fetch.push(url);
+                                                        ui.label(
+                                                            RichText::new("🙂")
+                                                                .small()
+                                                                .color(pal.muted),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
                             }
                             for att in &m.attachments {
                                 if att.is_image() {
                                     if let Some(tex) = self.tex_cache.get(&att.url) {
                                         let sz = tex.size_vec2();
-                                        let scale = (360.0 / sz.x.max(1.0)).min(240.0 / sz.y.max(1.0)).min(1.0);
+                                        let scale = (360.0 / sz.x.max(1.0))
+                                            .min(240.0 / sz.y.max(1.0))
+                                            .min(1.0);
                                         ui.image((tex.id(), sz * scale));
                                     } else {
                                         urls_to_fetch.push(att.url.clone());
-                                        ui.label(RichText::new(format!("🖼 {}", att.filename)).small().color(pal.muted));
+                                        ui.label(
+                                            RichText::new(format!("🖼 {}", att.filename))
+                                                .small()
+                                                .color(pal.muted),
+                                        );
                                     }
                                 } else {
-                                    ui.label(RichText::new(format!("📎 {}", att.filename)).small().color(pal.accent));
+                                    ui.label(
+                                        RichText::new(format!("📎 {}", att.filename))
+                                            .small()
+                                            .color(pal.accent),
+                                    );
+                                }
+                            }
+                            for emb in &m.embeds {
+                                if let Some(img_url) = emb.best_image_url() {
+                                    if let Some(tex) = self.tex_cache.get(img_url) {
+                                        let sz = tex.size_vec2();
+                                        let scale = (320.0 / sz.x.max(1.0))
+                                            .min(220.0 / sz.y.max(1.0))
+                                            .min(1.0);
+                                        ui.image((tex.id(), sz * scale));
+                                    } else {
+                                        urls_to_fetch.push(img_url.to_string());
+                                        if !emb.title.is_empty() {
+                                            ui.label(
+                                                RichText::new(&emb.title).small().color(pal.accent),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         });
@@ -1219,8 +1958,67 @@ impl PotacordApp {
             self.request_texture(&u);
         }
 
+        // Pending attachments preview strip
+        if !self.pending_attachments.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                let mut remove_idx = None;
+                for (idx, att) in self.pending_attachments.iter().enumerate() {
+                    Frame::new()
+                        .fill(pal.card)
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let kb = att.bytes.len() / 1024;
+                                ui.label(
+                                    RichText::new(format!("📎 {} ({kb} KB)", att.filename))
+                                        .small()
+                                        .color(pal.text),
+                                );
+                                if ui.small_button("×").clicked() {
+                                    remove_idx = Some(idx);
+                                }
+                            });
+                        });
+                }
+                if let Some(i) = remove_idx {
+                    self.pending_attachments.remove(i);
+                }
+            });
+        }
+
         ui.separator();
         ui.horizontal(|ui| {
+            if ui
+                .button("📎")
+                .on_hover_text(if es {
+                    "Adjuntar foto o archivo (también Ctrl+V o arrastrar)"
+                } else {
+                    "Attach photo/file (also Ctrl+V or drag & drop)"
+                })
+                .clicked()
+            {
+                self.open_file_picker();
+            }
+            if ui
+                .button("😀")
+                .on_hover_text(if es { "Emojis" } else { "Emojis" })
+                .clicked()
+            {
+                self.show_emoji_picker = !self.show_emoji_picker;
+                if self.show_emoji_picker {
+                    self.show_gif_picker = false;
+                }
+            }
+            if ui.button("GIF").clicked() {
+                self.show_gif_picker = !self.show_gif_picker;
+                if self.show_gif_picker {
+                    self.show_emoji_picker = false;
+                    if self.gif_results.is_empty() {
+                        self.load_gifs(String::new());
+                    }
+                }
+            }
             let hint = if es {
                 format!("Mensaje a {}...", self.active_channel_name)
             } else {
@@ -1228,7 +2026,7 @@ impl PotacordApp {
             };
             let edit = egui::TextEdit::singleline(&mut self.composer_text)
                 .hint_text(hint)
-                .desired_width((ui.available_width() - 84.0).max(120.0));
+                .desired_width((ui.available_width() - 78.0).max(120.0));
             let resp = ui.add(edit);
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 self.send_current_message();
@@ -1241,250 +2039,795 @@ impl PotacordApp {
     }
 
     fn render_voice_stage(&mut self, ui: &mut egui::Ui, pal: &theme::Palette, es: bool) {
+        let active_vc = self.active_voice_channel_id.clone();
+
+        // Build participant list (always includes self!)
+        let mut peer_list: Vec<VoicePeer> = self
+            .voice_peers
+            .values()
+            .filter(|p| p.channel_id == active_vc)
+            .cloned()
+            .collect();
+        if !self.self_user.id.is_empty() && !peer_list.iter().any(|p| p.user_id == self.self_user.id)
+        {
+            peer_list.insert(
+                0,
+                VoicePeer {
+                    user_id: self.self_user.id.clone(),
+                    display_name: self.self_user.display_name().to_string(),
+                    avatar_url: self.self_user.avatar_url(128).unwrap_or_default(),
+                    channel_id: active_vc.clone(),
+                    guild_id: self.active_voice_guild_id.clone(),
+                    self_mute: self.mic_muted,
+                    self_deaf: self.deafened,
+                    speaking: self.self_speaking,
+                    ..Default::default()
+                },
+            );
+        }
+        // Keep self speaking/mute flags live
+        for p in &mut peer_list {
+            if p.user_id == self.self_user.id {
+                p.speaking = self.self_speaking;
+                p.self_mute = self.mic_muted;
+                p.self_deaf = self.deafened;
+            }
+        }
+
+        // Stage top bar
         ui.horizontal(|ui| {
-            let live_btn_lbl = if self.broadcasting_stream {
-                if es { "⏹ Detener Go Live" } else { "⏹ Stop Go Live" }
-            } else if es {
-                "🖥 Go Live (GPU)"
+            ui.label(
+                RichText::new(format!("🔊 {}", self.active_channel_name))
+                    .strong()
+                    .size(16.0)
+                    .color(pal.text),
+            );
+            pill(
+                ui,
+                &format!("{} {}", peer_list.len(), if es { "en sala" } else { "in call" }),
+                pal.muted,
+                pal.card,
+            );
+            if !self.stream_status_text.is_empty() {
+                pill(ui, &self.stream_status_text, pal.accent, pal.accent_soft);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button(if es { "Ir al Chat" } else { "Back to Chat" }).clicked() {
+                    self.voice_stage_open = false;
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        let dock_h = 56.0;
+        let body_h = (ui.available_height() - dock_h).max(160.0);
+        let mut urls_to_fetch = Vec::new();
+        let mut watch_target: Option<String> = None;
+
+        ScrollArea::vertical().max_height(body_h).show(ui, |ui| {
+            // Cinema 16:9 Watch Stream canvas
+            if let Some(tex) = &self.video_tex {
+                let max_w = ui.available_width().max(320.0);
+                let max_h = (body_h * 0.64).max(200.0);
+                let sz = tex.size_vec2();
+                let scale = (max_w / sz.x.max(1.0)).min(max_h / sz.y.max(1.0));
+                Frame::new()
+                    .fill(Color32::BLACK)
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(4))
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.image((tex.id(), sz * scale));
+                            if ui
+                                .small_button(if es { "Dejar de ver" } else { "Stop watching" })
+                                .clicked()
+                            {
+                                watch_target = Some(String::new());
+                            }
+                        });
+                    });
+                ui.add_space(10.0);
+            }
+
+            // Responsive Discord-style uniform tile grid
+            let avail_w = ui.available_width().max(320.0);
+            let cols = if peer_list.len() <= 1 {
+                1
+            } else if peer_list.len() <= 4 {
+                2
+            } else if peer_list.len() <= 9 {
+                3
             } else {
-                "🖥 Go Live (GPU)"
+                4
+            };
+            let spacing = 12.0;
+            let tile_w = ((avail_w - spacing * ((cols - 1) as f32)) / (cols as f32)).clamp(160.0, 480.0);
+            let tile_h = if self.video_tex.is_some() {
+                118.0
+            } else {
+                (tile_w * 0.5625).clamp(150.0, 260.0)
+            };
+
+            let accent_palette = [
+                Color32::from_rgb(88, 101, 242),
+                Color32::from_rgb(235, 69, 158),
+                Color32::from_rgb(59, 165, 93),
+                Color32::from_rgb(237, 137, 54),
+                Color32::from_rgb(67, 181, 189),
+            ];
+
+            egui::Grid::new("stage_tile_grid")
+                .spacing([spacing, spacing])
+                .show(ui, |ui| {
+                    for (idx, peer) in peer_list.iter().enumerate() {
+                        let is_self = peer.user_id == self.self_user.id;
+                        let live_stream = self
+                            .streams
+                            .iter()
+                            .find(|s| s.channel_id == active_vc && s.owner_user_id == peer.user_id)
+                            .cloned();
+                        let ring = if peer.speaking {
+                            pal.green
+                        } else {
+                            Color32::from_rgb(45, 49, 60)
+                        };
+                        let tile_bg = accent_palette[idx % accent_palette.len()].gamma_multiply(0.18);
+
+                        Frame::new()
+                            .fill(tile_bg.blend(pal.card))
+                            .stroke(Stroke::new(if peer.speaking { 3.0_f32 } else { 1.5_f32 }, ring))
+                            .corner_radius(CornerRadius::same(14))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_min_size(Vec2::new(tile_w - 20.0, tile_h - 20.0));
+                                ui.set_max_size(Vec2::new(tile_w - 20.0, tile_h - 20.0));
+
+                                // Top-right badges (LIVE + settings popup for remote peers)
+                                ui.horizontal(|ui| {
+                                    if let Some(st) = &live_stream {
+                                        let lbl = if st.is_self {
+                                            "LIVE".to_string()
+                                        } else {
+                                            "🔴 WATCH LIVE".to_string()
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(lbl).small().strong().color(Color32::WHITE),
+                                                )
+                                                .fill(pal.red)
+                                                .corner_radius(CornerRadius::same(8)),
+                                            )
+                                            .clicked()
+                                            && !st.is_self
+                                        {
+                                            watch_target = Some(st.stream_key.clone());
+                                        }
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if !is_self {
+                                            ui.menu_button("⚙", |ui| {
+                                                if let Some(mp) = self.voice_peers.get_mut(&peer.user_id) {
+                                                    let mut vol = mp.volume;
+                                                    let mut muted = mp.local_mute;
+                                                    ui.label(RichText::new(&mp.display_name).strong());
+                                                    let cv = ui
+                                                        .add(egui::Slider::new(&mut vol, 0.0..=2.0).text("Vol"))
+                                                        .changed();
+                                                    let cm = ui
+                                                        .checkbox(&mut muted, if es { "Silenciar local" } else { "Local mute" })
+                                                        .changed();
+                                                    if cv || cm {
+                                                        mp.volume = vol;
+                                                        mp.local_mute = muted;
+                                                        if let Some(vh) = &self.voice {
+                                                            vh.try_send(VoiceCommand::SetPeerVolume {
+                                                                user_id: peer.user_id.clone(),
+                                                                volume: vol,
+                                                                muted,
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        if peer.self_deaf {
+                                            ui.label("🔕");
+                                        } else if peer.self_mute {
+                                            ui.label("🔇");
+                                        }
+                                    });
+                                });
+
+                                // Centered avatar
+                                let av_sz = if self.video_tex.is_some() { 48.0 } else { 78.0 };
+                                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                                    if !peer.avatar_url.is_empty() {
+                                        if let Some(tex) = self.tex_cache.get(&peer.avatar_url) {
+                                            ui.image((tex.id(), Vec2::new(av_sz, av_sz)));
+                                        } else {
+                                            urls_to_fetch.push(peer.avatar_url.clone());
+                                            let init = peer.display_name.chars().next().unwrap_or('?').to_string();
+                                            ui.add_sized(
+                                                [av_sz, av_sz],
+                                                egui::Button::new(RichText::new(init).size(av_sz * 0.42).strong().color(Color32::WHITE))
+                                                    .fill(accent_palette[idx % accent_palette.len()])
+                                                    .corner_radius(CornerRadius::same((av_sz / 2.0) as u8)),
+                                            );
+                                        }
+                                    } else {
+                                        let init = peer.display_name.chars().next().unwrap_or('?').to_string();
+                                        ui.add_sized(
+                                            [av_sz, av_sz],
+                                            egui::Button::new(RichText::new(init).size(av_sz * 0.42).strong().color(Color32::WHITE))
+                                                .fill(accent_palette[idx % accent_palette.len()])
+                                                .corner_radius(CornerRadius::same((av_sz / 2.0) as u8)),
+                                        );
+                                    }
+                                });
+
+                                // Bottom name pill
+                                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                                    Frame::new()
+                                        .fill(Color32::from_black_alpha(150))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(8, 3))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(&peer.display_name)
+                                                    .small()
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            );
+                                        });
+                                });
+                            });
+
+                        if (idx + 1) % cols == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+        });
+
+        for u in urls_to_fetch {
+            self.request_texture(&u);
+        }
+        if let Some(target) = watch_target {
+            if target.is_empty() {
+                self.stop_stream();
+            } else {
+                self.watch_stream(&target);
+            }
+        }
+
+        // Bottom centered Discord-style control dock
+        ui.separator();
+        ui.horizontal_centered(|ui| {
+            let mute_lbl = if self.mic_muted {
+                if es { "🔇 Micro OFF" } else { "🔇 Unmute" }
+            } else if es {
+                "🎙 Micro ON"
+            } else {
+                "🎙 Mute"
             };
             if ui
-                .button(RichText::new(live_btn_lbl).strong().color(if self.broadcasting_stream { pal.red } else { pal.text }))
+                .add(
+                    egui::Button::new(RichText::new(mute_lbl).strong().color(Color32::WHITE))
+                        .fill(if self.mic_muted { pal.red } else { pal.card })
+                        .corner_radius(CornerRadius::same(20))
+                        .min_size(Vec2::new(112.0, 36.0)),
+                )
+                .clicked()
+            {
+                self.mic_muted = !self.mic_muted;
+                if let Some(v) = &self.voice {
+                    v.try_send(VoiceCommand::SetMuted(self.mic_muted));
+                }
+            }
+
+            let deaf_lbl = if self.deafened { "🔕 Audio OFF" } else { "🎧 Audio ON" };
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(deaf_lbl).strong().color(Color32::WHITE))
+                        .fill(if self.deafened { pal.red } else { pal.card })
+                        .corner_radius(CornerRadius::same(20))
+                        .min_size(Vec2::new(112.0, 36.0)),
+                )
+                .clicked()
+            {
+                self.deafened = !self.deafened;
+                if let Some(v) = &self.voice {
+                    v.try_send(VoiceCommand::SetDeafen(self.deafened));
+                }
+            }
+
+            let live_lbl = if self.broadcasting_stream {
+                if es { "⏹ Parar LIVE" } else { "⏹ Stop LIVE" }
+            } else {
+                "🖥 Go Live"
+            };
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(live_lbl).strong().color(Color32::WHITE))
+                        .fill(if self.broadcasting_stream {
+                            pal.red
+                        } else {
+                            pal.accent
+                        })
+                        .corner_radius(CornerRadius::same(20))
+                        .min_size(Vec2::new(118.0, 36.0)),
+                )
                 .clicked()
             {
                 self.toggle_go_live();
             }
-            if ui.button(if es { "Ir al Chat" } else { "Back to Chat" }).clicked() {
-                self.voice_stage_open = false;
-            }
-            if !self.stream_status_text.is_empty() {
-                ui.label(RichText::new(&self.stream_status_text).color(pal.accent));
+
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(if es { "📞 Colgar" } else { "📞 Leave" }).strong().color(Color32::WHITE))
+                        .fill(pal.red)
+                        .corner_radius(CornerRadius::same(20))
+                        .min_size(Vec2::new(104.0, 36.0)),
+                )
+                .clicked()
+            {
+                self.leave_voice();
             }
         });
-        ui.add_space(8.0);
+    }
 
-        if let Some(tex) = &self.video_tex {
-            let max_w = ui.available_width().max(320.0);
-            let max_h = (ui.available_height() * 0.56).max(220.0);
-            let sz = tex.size_vec2();
-            let scale = (max_w / sz.x.max(1.0)).min(max_h / sz.y.max(1.0));
-            Frame::new().fill(Color32::BLACK).corner_radius(CornerRadius::same(10)).show(ui, |ui| {
-                ui.centered_and_justified(|ui| {
-                    ui.image((tex.id(), sz * scale));
-                });
-            });
-            ui.add_space(10.0);
-        }
+    fn render_emoji_picker(&mut self, ctx: &egui::Context, pal: &theme::Palette, es: bool) {
+        let mut open = self.show_emoji_picker;
+        let mut inserted: Option<String> = None;
+        let mut urls_to_fetch = Vec::new();
+        let custom = self.all_custom_emojis();
 
-        let active_vc = self.active_voice_channel_id.clone();
-        let peer_ids: Vec<String> = self
-            .voice_peers
-            .values()
-            .filter(|p| p.channel_id == active_vc)
-            .map(|p| p.user_id.clone())
-            .collect();
-
-        ui.horizontal_wrapped(|ui| {
-            for uid in peer_ids {
-                if let Some(peer) = self.voice_peers.get_mut(&uid) {
-                    let ring = if peer.speaking { pal.green } else { pal.divider };
-                    Frame::new()
-                        .fill(pal.card)
-                        .stroke(Stroke::new(2.0_f32, ring))
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_min_width(180.0);
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&peer.display_name).strong().color(pal.text));
-                                let status = if peer.self_mute {
-                                    "MUTED"
-                                } else if peer.speaking {
-                                    "SPEAKING"
+        egui::Window::new(if es { "Emojis" } else { "Emojis" })
+            .open(&mut open)
+            .resizable(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.emoji_filter)
+                        .hint_text(if es { "Buscar emoji..." } else { "Search emoji..." }),
+                );
+                let q = self.emoji_filter.to_ascii_lowercase();
+                ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    for (cat, list) in UNICODE_EMOJI_GROUPS {
+                        ui.label(RichText::new(*cat).small().strong().color(pal.muted));
+                        ui.horizontal_wrapped(|ui| {
+                            for em in *list {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new(*em).size(20.0))
+                                            .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    inserted = Some((*em).to_string());
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+                    if !custom.is_empty() {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(if es {
+                                "Emojis de tus servidores"
+                            } else {
+                                "Server Custom Emojis"
+                            })
+                            .small()
+                            .strong()
+                            .color(pal.muted),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for em in &custom {
+                                if !q.is_empty() && !em.name.to_ascii_lowercase().contains(&q) {
+                                    continue;
+                                }
+                                let url = em.url(48);
+                                if let Some(tex) = self.tex_cache.get(&url) {
+                                    if ui
+                                        .add(egui::ImageButton::new((tex.id(), Vec2::new(28.0, 28.0))))
+                                        .on_hover_text(format!(":{}:", em.name))
+                                        .clicked()
+                                    {
+                                        inserted = Some(em.token());
+                                    }
                                 } else {
-                                    "CONNECTED"
-                                };
-                                ui.label(RichText::new(status).small().color(if peer.speaking { pal.green } else { pal.muted }));
-                                if uid != self.self_user.id {
-                                    let mut vol = peer.volume;
-                                    let mut muted = peer.local_mute;
-                                    let changed_v = ui.add(egui::Slider::new(&mut vol, 0.0..=2.0).text("Vol")).changed();
-                                    let changed_m = ui.checkbox(&mut muted, if es { "Mutear" } else { "Mute" }).changed();
-                                    if changed_v || changed_m {
-                                        peer.volume = vol;
-                                        peer.local_mute = muted;
-                                        if let Some(vh) = &self.voice {
-                                            vh.try_send(VoiceCommand::SetPeerVolume {
-                                                user_id: uid.clone(),
-                                                volume: vol,
-                                                muted,
-                                            });
-                                        }
+                                    urls_to_fetch.push(url);
+                                    if ui.small_button(format!(":{}:", em.name)).clicked() {
+                                        inserted = Some(em.token());
                                     }
                                 }
-                            });
+                            }
                         });
-                }
-            }
-        });
-
-        let vc_streams: Vec<LiveStreamInfo> = self
-            .streams
-            .iter()
-            .filter(|s| s.channel_id == active_vc && !s.is_self)
-            .cloned()
-            .collect();
-        if !vc_streams.is_empty() {
-            ui.add_space(10.0);
-            ui.label(RichText::new(if es { "Streams EN VIVO" } else { "LIVE Streams" }).strong().color(pal.text));
-            ui.horizontal_wrapped(|ui| {
-                for st in vc_streams {
-                    let is_w = self.watching_stream && self.active_stream_key == st.stream_key;
-                    let lbl = if is_w {
-                        format!("👁 {} (ON)", st.owner_name)
-                    } else {
-                        format!("🔴 Watch {}", st.owner_name)
-                    };
-                    if ui.button(lbl).clicked() {
-                        self.watch_stream(&st.stream_key);
                     }
+                });
+            });
+
+        for u in urls_to_fetch {
+            self.request_texture(&u);
+        }
+        if let Some(tok) = inserted {
+            if !self.composer_text.is_empty() && !self.composer_text.ends_with(' ') {
+                self.composer_text.push(' ');
+            }
+            self.composer_text.push_str(&tok);
+            self.composer_text.push(' ');
+        }
+        self.show_emoji_picker = open;
+    }
+
+    fn render_gif_picker(&mut self, ctx: &egui::Context, pal: &theme::Palette, es: bool) {
+        let mut open = self.show_gif_picker;
+        let mut send_url: Option<String> = None;
+        let mut trigger_search = false;
+        let mut urls_to_fetch = Vec::new();
+
+        egui::Window::new("Discord GIFs")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.gif_query)
+                            .hint_text(if es { "Buscar GIF..." } else { "Search GIF..." })
+                            .desired_width(300.0),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        trigger_search = true;
+                    }
+                    if ui.button(if es { "Buscar" } else { "Search" }).clicked() {
+                        trigger_search = true;
+                    }
+                });
+                ui.separator();
+                if self.gif_loading {
+                    ui.label(RichText::new(if es { "Cargando GIFs..." } else { "Loading GIFs..." }).color(pal.muted));
+                } else {
+                    ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for g in &self.gif_results {
+                                if let Some(tex) = self.tex_cache.get(&g.preview_url) {
+                                    let sz = tex.size_vec2();
+                                    let scale = (180.0 / sz.x.max(1.0)).min(110.0 / sz.y.max(1.0));
+                                    if ui
+                                        .add(egui::ImageButton::new((tex.id(), sz * scale)))
+                                        .on_hover_text(&g.title)
+                                        .clicked()
+                                    {
+                                        send_url = Some(g.url.clone());
+                                    }
+                                } else {
+                                    urls_to_fetch.push(g.preview_url.clone());
+                                    if ui
+                                        .add_sized(
+                                            [120.0, 72.0],
+                                            egui::Button::new(
+                                                RichText::new(
+                                                    if g.title.is_empty() { "GIF" } else { &g.title },
+                                                )
+                                                .small(),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        send_url = Some(g.url.clone());
+                                    }
+                                }
+                            }
+                        });
+                    });
                 }
             });
+
+        for u in urls_to_fetch {
+            self.request_texture(&u);
         }
+        if trigger_search {
+            let q = self.gif_query.clone();
+            self.load_gifs(q);
+        }
+        if let Some(url) = send_url {
+            self.send_text_content(url);
+            open = false;
+        }
+        self.show_gif_picker = open;
     }
 
     fn render_settings_modal(&mut self, ctx: &egui::Context, pal: &theme::Palette, es: bool) {
         let mut open = self.show_settings_modal;
-        egui::Window::new(if es { "Ajustes de Potacord" } else { "Potacord Settings" })
-            .open(&mut open)
-            .resizable(false)
-            .default_width(480.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(if es { "Idioma:" } else { "Language:" });
-                    ui.selectable_value(&mut self.cfg.language, Language::Es, "Español");
-                    ui.selectable_value(&mut self.cfg.language, Language::En, "English");
-                });
-                ui.horizontal(|ui| {
-                    ui.label(if es { "Tema:" } else { "Theme:" });
-                    for t in UiTheme::ALL {
-                        ui.selectable_value(&mut self.cfg.theme, t, t.label());
-                    }
-                });
-                ui.separator();
-
-                egui::ComboBox::from_label(if es { "Micrófono (WASAPI)" } else { "Microphone (WASAPI)" })
-                    .selected_text(self.cfg.input_device.as_deref().unwrap_or("Default"))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.cfg.input_device, None, "Default");
-                        for d in &self.input_devices {
-                            ui.selectable_value(&mut self.cfg.input_device, Some(d.clone()), d);
-                        }
-                    });
-                egui::ComboBox::from_label(if es { "Salida (WASAPI)" } else { "Output (WASAPI)" })
-                    .selected_text(self.cfg.output_device.as_deref().unwrap_or("Default"))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.cfg.output_device, None, "Default");
-                        for d in &self.output_devices {
-                            ui.selectable_value(&mut self.cfg.output_device, Some(d.clone()), d);
-                        }
-                    });
-
-                if ui.add(egui::Slider::new(&mut self.cfg.mic_gain, 0.2..=3.0).text(if es { "Ganancia Micro" } else { "Mic Gain" })).changed() {
-                    if let Some(v) = &self.voice {
-                        v.try_send(VoiceCommand::SetMicGain(self.cfg.mic_gain));
-                    }
-                }
-                if ui.add(egui::Slider::new(&mut self.cfg.vad_threshold, 0.002..=0.12).text("VAD")).changed() {
-                    if let Some(v) = &self.voice {
-                        v.try_send(VoiceCommand::SetVadThreshold(self.cfg.vad_threshold));
-                    }
-                }
-                ui.separator();
-
-                ui.horizontal(|ui| {
-                    ui.label("Go Live:");
-                    for p in GoLivePreset::ALL {
-                        ui.selectable_value(&mut self.cfg.go_live_preset, p, p.label());
-                    }
-                });
-                ui.add(egui::Slider::new(&mut self.cfg.go_live_bitrate_kbps, 800..=12000).text("Bitrate (kbps)"));
-
-                ui.add_space(8.0);
-                if ui.button(RichText::new(if es { "Guardar Ajustes" } else { "Save Settings" }).strong().color(pal.green)).clicked() {
-                    let _ = self.cfg.save();
-                    self.banner_text = if es { "Ajustes guardados." } else { "Settings saved." }.to_string();
-                    self.banner_is_error = false;
+        egui::Window::new(if es {
+            "Ajustes de Potacord"
+        } else {
+            "Potacord Settings"
+        })
+        .open(&mut open)
+        .resizable(false)
+        .default_width(480.0)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(if es { "Idioma:" } else { "Language:" });
+                ui.selectable_value(&mut self.cfg.language, Language::Es, "Español");
+                ui.selectable_value(&mut self.cfg.language, Language::En, "English");
+            });
+            ui.horizontal(|ui| {
+                ui.label(if es { "Tema:" } else { "Theme:" });
+                for t in UiTheme::ALL {
+                    ui.selectable_value(&mut self.cfg.theme, t, t.label());
                 }
             });
+            ui.checkbox(
+                &mut self.cfg.minimize_to_tray,
+                if es {
+                    "Minimizar a la bandeja al cerrar (llamadas en segundo plano)"
+                } else {
+                    "Minimize to tray on close (keep calls in background)"
+                },
+            );
+            ui.separator();
+
+            egui::ComboBox::from_label(if es {
+                "Micrófono (WASAPI)"
+            } else {
+                "Microphone (WASAPI)"
+            })
+            .selected_text(self.cfg.input_device.as_deref().unwrap_or("Default"))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.cfg.input_device, None, "Default");
+                for d in &self.input_devices {
+                    ui.selectable_value(&mut self.cfg.input_device, Some(d.clone()), d);
+                }
+            });
+            egui::ComboBox::from_label(if es {
+                "Salida (WASAPI)"
+            } else {
+                "Output (WASAPI)"
+            })
+            .selected_text(self.cfg.output_device.as_deref().unwrap_or("Default"))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.cfg.output_device, None, "Default");
+                for d in &self.output_devices {
+                    ui.selectable_value(&mut self.cfg.output_device, Some(d.clone()), d);
+                }
+            });
+
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.cfg.mic_gain, 0.2..=3.0).text(if es {
+                        "Ganancia Micro"
+                    } else {
+                        "Mic Gain"
+                    }),
+                )
+                .changed()
+            {
+                if let Some(v) = &self.voice {
+                    v.try_send(VoiceCommand::SetMicGain(self.cfg.mic_gain));
+                }
+            }
+            if ui
+                .add(egui::Slider::new(&mut self.cfg.vad_threshold, 0.002..=0.12).text("VAD"))
+                .changed()
+            {
+                if let Some(v) = &self.voice {
+                    v.try_send(VoiceCommand::SetVadThreshold(self.cfg.vad_threshold));
+                }
+            }
+            ui.separator();
+
+            ui.horizontal(|ui| {
+                ui.label("Go Live:");
+                for p in GoLivePreset::ALL {
+                    ui.selectable_value(&mut self.cfg.go_live_preset, p, p.label());
+                }
+            });
+            ui.add(
+                egui::Slider::new(&mut self.cfg.go_live_bitrate_kbps, 800..=12000)
+                    .text("Bitrate (kbps)"),
+            );
+
+            ui.add_space(8.0);
+            if ui
+                .button(
+                    RichText::new(if es {
+                        "Guardar Ajustes"
+                    } else {
+                        "Save Settings"
+                    })
+                    .strong()
+                    .color(pal.green),
+                )
+                .clicked()
+            {
+                let _ = self.cfg.save();
+                self.banner_text = if es {
+                    "Ajustes guardados."
+                } else {
+                    "Settings saved."
+                }
+                .to_string();
+                self.banner_is_error = false;
+            }
+        });
         self.show_settings_modal = open;
     }
 
     fn render_login_modal(&mut self, ctx: &egui::Context, pal: &theme::Palette, es: bool) {
         let mut open = self.show_login_modal;
-        egui::Window::new(if es { "Iniciar Sesión — Potacord" } else { "Sign In — Potacord" })
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(420.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.login_tab_token, false, if es { "Correo + Contraseña" } else { "Email + Password" });
-                    ui.selectable_value(&mut self.login_tab_token, true, "Token");
-                });
-                ui.separator();
-                if self.login_tab_token {
-                    ui.label(if es { "Pega tu token de Discord:" } else { "Paste your Discord token:" });
-                    ui.add(egui::TextEdit::singleline(&mut self.login_token_input).password(true).desired_width(380.0));
+        let prev_tab = self.login_tab;
+        let mut restart_qr: Option<LoginTab> = None;
+
+        egui::Window::new(if es {
+            "Iniciar Sesión — Potacord"
+        } else {
+            "Sign In — Potacord"
+        })
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(450.0)
+        .show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.login_tab, LoginTab::QrDiscord, "QR Discord");
+                ui.selectable_value(&mut self.login_tab, LoginTab::QrWifi, "QR Wi-Fi");
+                ui.selectable_value(
+                    &mut self.login_tab,
+                    LoginTab::Password,
+                    if es { "Correo" } else { "Email" },
+                );
+                ui.selectable_value(&mut self.login_tab, LoginTab::Token, "Token");
+            });
+            ui.separator();
+
+            match self.login_tab {
+                LoginTab::QrDiscord | LoginTab::QrWifi => {
+                    ui.vertical_centered(|ui| {
+                        if let Some(tex) = &self.qr_tex {
+                            ui.image((tex.id(), Vec2::new(220.0, 220.0)));
+                        } else {
+                            ui.add_space(60.0);
+                            ui.spinner();
+                            ui.add_space(60.0);
+                        }
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(&self.qr_status).color(if self.qr_is_error {
+                                pal.red
+                            } else {
+                                pal.text
+                            }),
+                        );
+                        if self.login_tab == LoginTab::QrWifi && !self.qr_url.is_empty() {
+                            ui.label(RichText::new(&self.qr_url).small().color(pal.accent));
+                        }
+                        ui.add_space(6.0);
+                        if ui
+                            .button(if es {
+                                "Generar nuevo QR"
+                            } else {
+                                "Refresh QR"
+                            })
+                            .clicked()
+                        {
+                            restart_qr = Some(self.login_tab);
+                        }
+                    });
+                }
+                LoginTab::Token => {
+                    ui.label(if es {
+                        "Pega tu token de Discord:"
+                    } else {
+                        "Paste your Discord token:"
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.login_token_input)
+                            .password(true)
+                            .desired_width(400.0),
+                    );
                     ui.add_space(6.0);
-                    if ui.button(if es { "Conectar" } else { "Connect" }).clicked() && !self.login_token_input.trim().is_empty() {
+                    if ui.button(if es { "Conectar" } else { "Connect" }).clicked()
+                        && !self.login_token_input.trim().is_empty()
+                    {
                         let t = self.login_token_input.trim().to_string();
                         self.login_token_input.clear();
                         self.apply_new_token(t);
                     }
-                } else if !self.login_mfa_ticket.is_empty() {
-                    ui.label(if es { "Código 2FA (6 dígitos):" } else { "2FA Code (6 digits):" });
-                    ui.text_edit_singleline(&mut self.login_mfa_code);
-                    if ui.button(if es { "Verificar" } else { "Verify" }).clicked() && !self.login_busy {
-                        self.login_busy = true;
-                        let rest = self.rest.clone();
-                        let ticket = self.login_mfa_ticket.clone();
-                        let code = self.login_mfa_code.clone();
-                        let tx = self.ui_tx.clone();
-                        self.rt.spawn(async move {
-                            let res = rest.submit_mfa_totp(&ticket, &code).await;
-                            let _ = tx.send(UiAsyncEvent::LoginResult(res)).await;
+                }
+                LoginTab::Password => {
+                    if !self.login_mfa_ticket.is_empty() {
+                        ui.label(if es {
+                            "Código 2FA (6 dígitos):"
+                        } else {
+                            "2FA Code (6 digits):"
                         });
+                        ui.text_edit_singleline(&mut self.login_mfa_code);
+                        if ui.button(if es { "Verificar" } else { "Verify" }).clicked()
+                            && !self.login_busy
+                        {
+                            self.login_busy = true;
+                            let rest = self.rest.clone();
+                            let ticket = self.login_mfa_ticket.clone();
+                            let code = self.login_mfa_code.clone();
+                            let tx = self.ui_tx.clone();
+                            self.rt.spawn(async move {
+                                let res = rest.submit_mfa_totp(&ticket, &code).await;
+                                let _ = tx.send(UiAsyncEvent::LoginResult(res)).await;
+                            });
+                        }
+                    } else {
+                        ui.label(if es {
+                            "Correo o teléfono:"
+                        } else {
+                            "Email or phone:"
+                        });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.login_email).desired_width(400.0),
+                        );
+                        ui.label(if es { "Contraseña:" } else { "Password:" });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.login_password)
+                                .password(true)
+                                .desired_width(400.0),
+                        );
+                        ui.add_space(6.0);
+                        if ui
+                            .button(if es {
+                                "Iniciar Sesión"
+                            } else {
+                                "Sign In"
+                            })
+                            .clicked()
+                            && !self.login_busy
+                        {
+                            self.login_busy = true;
+                            self.login_status = if es {
+                                "Conectando..."
+                            } else {
+                                "Signing in..."
+                            }
+                            .to_string();
+                            self.login_is_error = false;
+                            let rest = self.rest.clone();
+                            let email = self.login_email.clone();
+                            let pass = self.login_password.clone();
+                            let tx = self.ui_tx.clone();
+                            self.rt.spawn(async move {
+                                let res = rest.login_email_password(&email, &pass).await;
+                                let _ = tx.send(UiAsyncEvent::LoginResult(res)).await;
+                            });
+                        }
                     }
-                } else {
-                    ui.label(if es { "Correo o teléfono:" } else { "Email or phone:" });
-                    ui.add(egui::TextEdit::singleline(&mut self.login_email).desired_width(380.0));
-                    ui.label(if es { "Contraseña:" } else { "Password:" });
-                    ui.add(egui::TextEdit::singleline(&mut self.login_password).password(true).desired_width(380.0));
-                    ui.add_space(6.0);
-                    if ui.button(if es { "Iniciar Sesión" } else { "Sign In" }).clicked() && !self.login_busy {
-                        self.login_busy = true;
-                        self.login_status = if es { "Conectando..." } else { "Signing in..." }.to_string();
-                        self.login_is_error = false;
-                        let rest = self.rest.clone();
-                        let email = self.login_email.clone();
-                        let pass = self.login_password.clone();
-                        let tx = self.ui_tx.clone();
-                        self.rt.spawn(async move {
-                            let res = rest.login_email_password(&email, &pass).await;
-                            let _ = tx.send(UiAsyncEvent::LoginResult(res)).await;
-                        });
+                    if !self.login_status.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(&self.login_status).color(if self.login_is_error {
+                            pal.red
+                        } else {
+                            pal.green
+                        }));
                     }
                 }
-                if !self.login_status.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(&self.login_status)
-                            .color(if self.login_is_error { pal.red } else { pal.green }),
-                    );
-                }
-            });
+            }
+        });
+
+        if self.login_tab != prev_tab {
+            if matches!(self.login_tab, LoginTab::QrDiscord | LoginTab::QrWifi) {
+                self.start_qr_flow(self.login_tab);
+            } else {
+                self.stop_qr_flow();
+            }
+        }
+        if let Some(tab) = restart_qr {
+            self.start_qr_flow(tab);
+        }
+        if !open && self.show_login_modal {
+            self.stop_qr_flow();
+        }
         self.show_login_modal = open;
     }
 }
@@ -1500,17 +2843,65 @@ fn pill(ui: &mut egui::Ui, label: &str, fg: Color32, bg: Color32) {
         });
 }
 
+fn install_system_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+        fonts
+            .font_data
+            .insert("segoe_ui".to_string(), Arc::new(FontData::from_owned(bytes)));
+        if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+            fam.insert(0, "segoe_ui".to_string());
+        }
+    }
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguiemj.ttf") {
+        fonts.font_data.insert(
+            "segoe_emoji".to_string(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
+        if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+            fam.push("segoe_emoji".to_string());
+        }
+        if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
+            fam.push("segoe_emoji".to_string());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn init_logging() {
+    let log_path = AppConfig::config_path()
+        .parent()
+        .map(|p| p.join("potacord.log"))
+        .unwrap_or_else(|| PathBuf::from("potacord.log"));
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)
+        .ok();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    if let Some(f) = file {
+        let shared = Arc::new(Mutex::new(f));
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(move || LogWriter(Arc::clone(&shared)))
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    }
+}
+
 fn main() -> eframe::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    init_logging();
 
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2) // Lean 2-thread runtime for ultra-low CPU/RAM footprint
+            .worker_threads(2)
             .enable_all()
             .build()
             .expect("tokio runtime"),
@@ -1529,7 +2920,11 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(PotacordApp::new(Arc::clone(&rt))))
+            install_system_fonts(&cc.egui_ctx);
+            Ok(Box::new(PotacordApp::new(
+                Arc::clone(&rt),
+                cc.egui_ctx.clone(),
+            )))
         }),
     )
 }

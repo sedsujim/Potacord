@@ -9,6 +9,7 @@ pub struct Palette {
     pub card: Color32,
     #[allow(dead_code)]
     pub hover: Color32,
+    #[allow(dead_code)]
     pub divider: Color32,
     pub accent: Color32,
     pub accent_soft: Color32,

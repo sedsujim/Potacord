@@ -49,29 +49,41 @@ impl DcBlocker {
     }
 }
 
-/// Per-SSRC jitter reorder buffer + pure-Rust Opus decoder.
+/// Per-SSRC jitter reorder buffer + pure-Rust Opus decoder + bounded stereo 48 kHz PCM ring.
 struct PeerAudioState {
     decoder: OpusDecoder,
     reorder: BTreeMap<u16, Vec<u8>>,
+    pcm_ring: VecDeque<f32>, // interleaved stereo 48 kHz
     next_seq: Option<u16>,
     volume: f32,
     muted: bool,
 }
 
+const MAX_PEER_PCM_SAMPLES: usize = (SAMPLE_RATE * CHANNELS * 180) / 1000; // 180 ms cap per peer
+
 pub struct VoiceMixer {
     peers: HashMap<u32, PeerAudioState>,
-    out_ring: VecDeque<f32>,
     deafen: bool,
-    max_ring_samples: usize,
+    // Output resampler state (48 kHz -> device output sample rate)
+    resample_pos: f64,
+    prev_l: f32,
+    prev_r: f32,
+    cur_l: f32,
+    cur_r: f32,
+    has_cur: bool,
 }
 
 impl Default for VoiceMixer {
     fn default() -> Self {
         Self {
             peers: HashMap::new(),
-            out_ring: VecDeque::with_capacity(SAMPLE_RATE * CHANNELS / 2),
             deafen: false,
-            max_ring_samples: SAMPLE_RATE * CHANNELS / 4, // 250 ms cap
+            resample_pos: 0.0,
+            prev_l: 0.0,
+            prev_r: 0.0,
+            cur_l: 0.0,
+            cur_r: 0.0,
+            has_cur: false,
         }
     }
 }
@@ -80,7 +92,9 @@ impl VoiceMixer {
     pub fn set_deafen(&mut self, deafen: bool) {
         self.deafen = deafen;
         if deafen {
-            self.out_ring.clear();
+            for p in self.peers.values_mut() {
+                p.pcm_ring.clear();
+            }
         }
     }
 
@@ -88,6 +102,9 @@ impl VoiceMixer {
         if let Some(p) = self.peers.get_mut(&ssrc) {
             p.volume = volume.clamp(0.0, 2.0);
             p.muted = muted;
+            if muted {
+                p.pcm_ring.clear();
+            }
         }
     }
 
@@ -103,6 +120,7 @@ impl VoiceMixer {
             decoder: OpusDecoder::new(SAMPLE_RATE as i32, CHANNELS)
                 .expect("opus decoder init"),
             reorder: BTreeMap::new(),
+            pcm_ring: VecDeque::with_capacity(FRAME_SIZE * CHANNELS * 4),
             next_seq: None,
             volume,
             muted,
@@ -114,46 +132,149 @@ impl VoiceMixer {
         }
         state.reorder.insert(seq, opus.to_vec());
 
-        // Drain in-order packets (wait at most 2 packets for reordering to keep latency ultra low).
-        let mut pkt_to_decode = None;
-        if let Some(expected) = state.next_seq {
-            if let Some(p) = state.reorder.remove(&expected) {
-                state.next_seq = Some(expected.wrapping_add(1));
-                pkt_to_decode = Some(p);
-            } else if state.reorder.len() >= 3 {
-                if let Some((s, p)) = state.reorder.pop_first() {
-                    state.next_seq = Some(s.wrapping_add(1));
-                    pkt_to_decode = Some(p);
+        // Drain all ready in-order packets (wait at most 2 packets for jitter reordering).
+        let mut last_rms = 0.0f32;
+        loop {
+            let pkt_to_decode = if let Some(expected) = state.next_seq {
+                if let Some(p) = state.reorder.remove(&expected) {
+                    state.next_seq = Some(expected.wrapping_add(1));
+                    Some(p)
+                } else if state.reorder.len() >= 3 {
+                    state.reorder.pop_first().map(|(s, p)| {
+                        state.next_seq = Some(s.wrapping_add(1));
+                        p
+                    })
+                } else {
+                    None
                 }
-            }
-        } else if let Some((s, p)) = state.reorder.pop_first() {
-            state.next_seq = Some(s.wrapping_add(1));
-            pkt_to_decode = Some(p);
-        }
+            } else {
+                state.reorder.pop_first().map(|(s, p)| {
+                    state.next_seq = Some(s.wrapping_add(1));
+                    p
+                })
+            };
 
-        let Some(pkt) = pkt_to_decode else {
-            return 0.0;
-        };
+            let Some(pkt) = pkt_to_decode else {
+                break;
+            };
 
-        let mut pcm = [0.0f32; FRAME_SIZE * CHANNELS];
-        let Ok(decoded) = state.decoder.decode(&pkt, FRAME_SIZE, &mut pcm) else {
-            return 0.0;
-        };
-        let n = decoded * CHANNELS;
-        let mut sum_sq = 0.0f32;
-        for s in &pcm[..n] {
-            let scaled = *s * state.volume;
-            sum_sq += scaled * scaled;
-            if self.out_ring.len() < self.max_ring_samples {
-                self.out_ring.push_back(scaled.clamp(-1.0, 1.0));
+            let mut pcm = [0.0f32; FRAME_SIZE * CHANNELS];
+            let Ok(decoded) = state.decoder.decode(&pkt, FRAME_SIZE, &mut pcm) else {
+                continue;
+            };
+            let n = decoded * CHANNELS;
+            let mut sum_sq = 0.0f32;
+            for s in &pcm[..n] {
+                let scaled = *s * state.volume;
+                sum_sq += scaled * scaled;
+                if state.pcm_ring.len() >= MAX_PEER_PCM_SAMPLES {
+                    state.pcm_ring.pop_front();
+                }
+                state.pcm_ring.push_back(scaled);
+            }
+            let rms = (sum_sq / (n.max(1) as f32)).sqrt();
+            if rms > last_rms {
+                last_rms = rms;
             }
         }
-        (sum_sq / (n.max(1) as f32)).sqrt()
+        last_rms
     }
 
-    pub fn read_samples(&mut self, out: &mut [f32]) {
-        for sample in out.iter_mut() {
-            *sample = self.out_ring.pop_front().unwrap_or(0.0);
+    /// Pulls a single mixed stereo 48 kHz frame from all active peers.
+    fn next_mixed_frame(&mut self) -> (f32, f32) {
+        if self.deafen {
+            return (0.0, 0.0);
+        }
+        let mut l = 0.0f32;
+        let mut r = 0.0f32;
+        let mut any = false;
+        for p in self.peers.values_mut() {
+            if p.muted {
+                p.pcm_ring.clear();
+                continue;
+            }
+            if let (Some(pl), Some(pr)) = (p.pcm_ring.pop_front(), p.pcm_ring.pop_front()) {
+                l += pl;
+                r += pr;
+                any = true;
+            }
+        }
+        if !any {
+            return (0.0, 0.0);
+        }
+        // Soft limiter prevents harsh digital clipping when multiple people talk at once.
+        (soft_clip(l), soft_clip(r))
+    }
+
+    /// Reads interleaved samples at `out_rate` Hz and `out_ch` channels.
+    pub fn read_output(&mut self, out: &mut [f32], out_rate: u32, out_ch: usize) {
+        let ch = out_ch.max(1);
+        let rate = out_rate.max(8_000) as f64;
+        let frames = out.len() / ch;
+
+        if out_rate == SAMPLE_RATE as u32 {
+            // Fast 1:1 zero-resample path.
+            for f in 0..frames {
+                let (l, r) = self.next_mixed_frame();
+                write_frame(&mut out[f * ch..(f + 1) * ch], l, r);
+            }
+            return;
+        }
+
+        let step = (SAMPLE_RATE as f64) / rate;
+        if !self.has_cur {
+            let (l, r) = self.next_mixed_frame();
+            self.prev_l = l;
+            self.prev_r = r;
+            let (l2, r2) = self.next_mixed_frame();
+            self.cur_l = l2;
+            self.cur_r = r2;
+            self.has_cur = true;
+        }
+
+        for f in 0..frames {
+            while self.resample_pos >= 1.0 {
+                self.resample_pos -= 1.0;
+                self.prev_l = self.cur_l;
+                self.prev_r = self.cur_r;
+                let (nl, nr) = self.next_mixed_frame();
+                self.cur_l = nl;
+                self.cur_r = nr;
+            }
+            let t = self.resample_pos as f32;
+            let l = self.prev_l + (self.cur_l - self.prev_l) * t;
+            let r = self.prev_r + (self.cur_r - self.prev_r) * t;
+            write_frame(&mut out[f * ch..(f + 1) * ch], l, r);
+            self.resample_pos += step;
+        }
+    }
+}
+
+#[inline]
+fn soft_clip(x: f32) -> f32 {
+    if x > 1.0 {
+        1.0
+    } else if x < -1.0 {
+        -1.0
+    } else {
+        x
+    }
+}
+
+#[inline]
+fn write_frame(dst: &mut [f32], l: f32, r: f32) {
+    match dst.len() {
+        1 => dst[0] = (l + r) * 0.5,
+        2 => {
+            dst[0] = l;
+            dst[1] = r;
+        }
+        _ => {
+            dst[0] = l;
+            dst[1] = r;
+            for s in &mut dst[2..] {
+                *s = 0.0;
+            }
         }
     }
 }
@@ -162,6 +283,7 @@ pub struct CapturePacket {
     pub opus: Vec<u8>,
     pub rms: f32,
     pub speaking: bool,
+    pub send_udp: bool,
 }
 
 pub struct WasapiAudio {
@@ -184,10 +306,16 @@ impl WasapiAudio {
 
         let out_dev = find_output_device(&host, output_name);
         let out_stream = out_dev.and_then(|d| open_output_stream(d, Arc::clone(&mixer)));
+        if out_stream.is_none() {
+            warn!("No WASAPI output stream could be opened!");
+        }
 
         let in_dev = find_input_device(&host, input_name);
         let in_stream =
             in_dev.and_then(|d| open_input_stream(d, mic_gain, vad_threshold, mic_muted, tx_out));
+        if in_stream.is_none() {
+            warn!("No WASAPI input stream could be opened!");
+        }
 
         Self {
             _in_stream: in_stream,
@@ -222,12 +350,14 @@ fn find_output_device(host: &cpal::Host, wanted: Option<&str>) -> Option<Device>
 fn open_output_stream(dev: Device, mixer: Arc<Mutex<VoiceMixer>>) -> Option<Stream> {
     let supported = dev.default_output_config().ok()?;
     let config: StreamConfig = supported.clone().into();
-    let ch = config.channels as usize;
+    let out_rate = config.sample_rate.0;
+    let out_ch = config.channels as usize;
     info!(
-        "WASAPI output opened: {:?} {}Hz {}ch",
+        "WASAPI output opened: {:?} {}Hz {}ch fmt={:?}",
         dev.name().ok(),
-        config.sample_rate.0,
-        ch
+        out_rate,
+        out_ch,
+        supported.sample_format()
     );
 
     let err_fn = |err| warn!("WASAPI output error: {err}");
@@ -236,38 +366,56 @@ fn open_output_stream(dev: Device, mixer: Arc<Mutex<VoiceMixer>>) -> Option<Stre
             &config,
             move |data: &mut [f32], _| {
                 if let Ok(mut mx) = mixer.lock() {
-                    if ch == 2 {
-                        mx.read_samples(data);
+                    mx.read_output(data, out_rate, out_ch);
+                } else {
+                    data.fill(0.0);
+                }
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::I16 => {
+            let mut scratch = Vec::<f32>::new();
+            dev.build_output_stream(
+                &config,
+                move |data: &mut [i16], _| {
+                    scratch.resize(data.len(), 0.0);
+                    if let Ok(mut mx) = mixer.lock() {
+                        mx.read_output(&mut scratch, out_rate, out_ch);
                     } else {
-                        for frame in data.chunks_mut(ch) {
-                            let mut st = [0.0f32; 2];
-                            mx.read_samples(&mut st);
-                            let mono = (st[0] + st[1]) * 0.5;
-                            for s in frame.iter_mut() {
-                                *s = mono;
-                            }
-                        }
+                        scratch.fill(0.0);
                     }
-                }
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::I16 => dev.build_output_stream(
-            &config,
-            move |data: &mut [i16], _| {
-                if let Ok(mut mx) = mixer.lock() {
-                    for s in data.iter_mut() {
-                        let mut one = [0.0f32; 1];
-                        mx.read_samples(&mut one);
-                        *s = (one[0].clamp(-1.0, 1.0) * 32767.0) as i16;
+                    for (dst, &src) in data.iter_mut().zip(scratch.iter()) {
+                        *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
                     }
-                }
-            },
-            err_fn,
-            None,
-        ),
-        _ => return None,
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::U16 => {
+            let mut scratch = Vec::<f32>::new();
+            dev.build_output_stream(
+                &config,
+                move |data: &mut [u16], _| {
+                    scratch.resize(data.len(), 0.0);
+                    if let Ok(mut mx) = mixer.lock() {
+                        mx.read_output(&mut scratch, out_rate, out_ch);
+                    } else {
+                        scratch.fill(0.0);
+                    }
+                    for (dst, &src) in data.iter_mut().zip(scratch.iter()) {
+                        *dst = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        other => {
+            warn!("Unsupported WASAPI output sample format: {other:?}");
+            return None;
+        }
     }
     .ok()?;
 
@@ -287,10 +435,11 @@ fn open_input_stream(
     let in_rate = config.sample_rate.0 as usize;
     let in_ch = config.channels as usize;
     info!(
-        "WASAPI input opened: {:?} {}Hz {}ch",
+        "WASAPI input opened: {:?} {}Hz {}ch fmt={:?}",
         dev.name().ok(),
         in_rate,
-        in_ch
+        in_ch,
+        supported.sample_format()
     );
 
     let mut encoder = OpusEncoder::new(SAMPLE_RATE as i32, CHANNELS, Application::Voip).ok()?;
@@ -299,24 +448,45 @@ fn open_input_stream(
     let mut dc_l = DcBlocker::default();
     let mut dc_r = DcBlocker::default();
     let mut was_speaking = false;
+    let mut hangover_frames = 0u8;
     let mut silence_frames_left = 0u8;
     let mut out_opus = [0u8; 1500];
-    let step = (in_rate as f32) / (SAMPLE_RATE as f32);
-    let mut frac = 0.0f32;
+
+    // Proper linear-interpolation resampler state (in_rate -> 48,000 Hz)
+    let step = (in_rate as f64) / (SAMPLE_RATE as f64);
+    let mut resample_pos = 0.0f64;
+    let mut prev_sample = 0.0f32;
+    let mut in_buf: Vec<f32> = Vec::with_capacity(4096);
 
     let mut process_block = move |mono_samples: &[f32]| {
         let gain = mic_gain.lock().map(|g| *g).unwrap_or(1.0);
-        let vad = vad_threshold.lock().map(|v| *v).unwrap_or(0.018);
+        let vad = vad_threshold.lock().map(|v| *v).unwrap_or(0.015);
         let muted = mic_muted.load(std::sync::atomic::Ordering::Relaxed);
 
-        for &raw in mono_samples {
-            frac += 1.0;
-            while frac >= step {
-                frac -= step;
+        if in_rate == SAMPLE_RATE {
+            for &raw in mono_samples {
                 let s = (raw * gain).clamp(-1.0, 1.0);
                 accum.push(dc_l.process(s));
                 accum.push(dc_r.process(s));
             }
+        } else {
+            in_buf.clear();
+            in_buf.push(prev_sample);
+            in_buf.extend_from_slice(mono_samples);
+            let max_idx = in_buf.len().saturating_sub(1);
+            while (resample_pos as usize) < max_idx {
+                let idx = resample_pos as usize;
+                let frac = (resample_pos - idx as f64) as f32;
+                let raw = in_buf[idx] + (in_buf[idx + 1] - in_buf[idx]) * frac;
+                let s = (raw * gain).clamp(-1.0, 1.0);
+                accum.push(dc_l.process(s));
+                accum.push(dc_r.process(s));
+                resample_pos += step;
+            }
+            if let Some(&last) = in_buf.last() {
+                prev_sample = last;
+            }
+            resample_pos = (resample_pos - max_idx as f64).max(0.0);
         }
 
         while accum.len() >= FRAME_SIZE * CHANNELS {
@@ -324,21 +494,33 @@ fn open_input_stream(
             if muted {
                 if was_speaking {
                     was_speaking = false;
+                    hangover_frames = 0;
                     silence_frames_left = 5;
                 }
-                if silence_frames_left > 0 {
+                let send_udp = if silence_frames_left > 0 {
                     silence_frames_left -= 1;
-                    let _ = tx_out.try_send(CapturePacket {
-                        opus: OPUS_SILENCE.to_vec(),
-                        rms: 0.0,
-                        speaking: false,
-                    });
-                }
+                    true
+                } else {
+                    false
+                };
+                let _ = tx_out.try_send(CapturePacket {
+                    opus: OPUS_SILENCE.to_vec(),
+                    rms: 0.0,
+                    speaking: false,
+                    send_udp,
+                });
                 continue;
             }
             let sum_sq: f32 = frame.iter().map(|s| s * s).sum();
             let rms = (sum_sq / (frame.len() as f32)).sqrt();
-            let speaking = rms >= vad;
+            let above_vad = rms >= vad;
+
+            if above_vad {
+                hangover_frames = 12; // ~240 ms tail so words aren't clipped
+            } else if hangover_frames > 0 {
+                hangover_frames -= 1;
+            }
+            let speaking = above_vad || hangover_frames > 0;
 
             if speaking {
                 was_speaking = true;
@@ -348,22 +530,33 @@ fn open_input_stream(
                         opus: out_opus[..len].to_vec(),
                         rms,
                         speaking: true,
+                        send_udp: true,
                     });
                 }
             } else if was_speaking {
                 was_speaking = false;
+                silence_frames_left = 4;
                 let _ = tx_out.try_send(CapturePacket {
                     opus: OPUS_SILENCE.to_vec(),
                     rms,
                     speaking: false,
+                    send_udp: true,
                 });
-                silence_frames_left = 4;
             } else if silence_frames_left > 0 {
                 silence_frames_left -= 1;
                 let _ = tx_out.try_send(CapturePacket {
                     opus: OPUS_SILENCE.to_vec(),
                     rms,
                     speaking: false,
+                    send_udp: true,
+                });
+            } else {
+                // Keep UI mic meter alive without transmitting UDP silence packets.
+                let _ = tx_out.try_send(CapturePacket {
+                    opus: Vec::new(),
+                    rms,
+                    speaking: false,
+                    send_udp: false,
                 });
             }
         }
@@ -397,7 +590,42 @@ fn open_input_stream(
             err_fn,
             None,
         ),
-        _ => return None,
+        SampleFormat::U16 => dev.build_input_stream(
+            &config,
+            move |data: &[u16], _| {
+                let mut mono = Vec::with_capacity(data.len() / in_ch.max(1));
+                for frame in data.chunks(in_ch.max(1)) {
+                    let sum: f32 = frame
+                        .iter()
+                        .map(|&s| ((s as f32) / 32768.0) - 1.0)
+                        .sum();
+                    mono.push(sum / (frame.len().max(1) as f32));
+                }
+                process_block(&mono);
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::I32 => dev.build_input_stream(
+            &config,
+            move |data: &[i32], _| {
+                let mut mono = Vec::with_capacity(data.len() / in_ch.max(1));
+                for frame in data.chunks(in_ch.max(1)) {
+                    let sum: f32 = frame
+                        .iter()
+                        .map(|&s| (s as f64 / 2_147_483_648.0) as f32)
+                        .sum();
+                    mono.push(sum / (frame.len().max(1) as f32));
+                }
+                process_block(&mono);
+            },
+            err_fn,
+            None,
+        ),
+        other => {
+            warn!("Unsupported WASAPI input sample format: {other:?}");
+            return None;
+        }
     }
     .ok()?;
 

@@ -1,6 +1,6 @@
 use crate::models::{
-    Channel, ChannelKind, ConnectionStatus, Guild, LiveStreamInfo, Message, ReadySnapshot,
-    UserProfile, UserSelf, VoicePeer, sort_dm_channels_desc,
+    Channel, ChannelKind, ConnectionStatus, CustomEmoji, Guild, LiveStreamInfo, Message,
+    ReadySnapshot, UserProfile, UserSelf, VoicePeer, sort_dm_channels_desc,
 };
 use crate::rest::{parse_channel_value, parse_message_value, str_field};
 use futures_util::{SinkExt, StreamExt};
@@ -468,6 +468,39 @@ async fn handle_dispatch(
                     .await;
             }
         }
+        "CALL_CREATE" | "CALL_UPDATE" => {
+            let cid = str_field(d, "channel_id");
+            if let Some(vs_arr) = d.get("voice_states").and_then(Value::as_array) {
+                for vs in vs_arr {
+                    let uid = str_field(vs, "user_id");
+                    let sid = str_field(vs, "session_id");
+                    if uid.is_empty() {
+                        continue;
+                    }
+                    let prof = profiles.get(&uid);
+                    let peer = VoicePeer {
+                        user_id: uid.clone(),
+                        display_name: prof
+                            .map(|p| p.best_name().to_string())
+                            .unwrap_or_else(|| uid.clone()),
+                        avatar_url: prof.and_then(|p| p.avatar_url(128)).unwrap_or_default(),
+                        channel_id: cid.clone(),
+                        guild_id: String::new(),
+                        self_mute: vs.get("self_mute").and_then(Value::as_bool).unwrap_or(false),
+                        self_deaf: vs.get("self_deaf").and_then(Value::as_bool).unwrap_or(false),
+                        ..Default::default()
+                    };
+                    let is_self = !self_user_id.is_empty() && uid == *self_user_id;
+                    let _ = event_tx
+                        .send(GatewayEvent::VoiceStateUpdate {
+                            peer,
+                            session_id: sid,
+                            is_self,
+                        })
+                        .await;
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -595,11 +628,26 @@ pub fn extract_ready_snapshot(d: &Value) -> ReadySnapshot {
                     }
                 }
             }
+            let mut emojis = Vec::new();
+            if let Some(em_arr) = g.get("emojis").and_then(Value::as_array) {
+                for em in em_arr.iter().take(200) {
+                    let eid = str_field(em, "id");
+                    let ename = str_field(em, "name");
+                    if !eid.is_empty() && !ename.is_empty() {
+                        emojis.push(CustomEmoji {
+                            id: eid,
+                            name: ename,
+                            animated: em.get("animated").and_then(Value::as_bool).unwrap_or(false),
+                        });
+                    }
+                }
+            }
             snap.guilds.push(Guild {
                 id: gid,
                 name: str_field(props, "name"),
                 icon: str_field(props, "icon"),
                 channels,
+                emojis,
             });
         }
     }

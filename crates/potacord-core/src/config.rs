@@ -115,7 +115,7 @@ impl Default for AppConfig {
             start_muted: false,
             go_live_preset: GoLivePreset::P720Fps60,
             go_live_bitrate_kbps: 4500,
-            minimize_to_tray: false,
+            minimize_to_tray: true,
             desktop_user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36".to_string(),
         }
     }

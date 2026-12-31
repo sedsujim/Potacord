@@ -121,11 +121,67 @@ impl UserProfile {
 }
 
 #[derive(Debug, Clone)]
+pub struct CustomEmoji {
+    pub id: String,
+    pub name: String,
+    pub animated: bool,
+}
+
+impl CustomEmoji {
+    pub fn url(&self, size: u32) -> String {
+        let ext = if self.animated { "gif" } else { "png" };
+        format!("https://cdn.discordapp.com/emojis/{}.{ext}?size={size}", self.id)
+    }
+
+    pub fn token(&self) -> String {
+        if self.animated {
+            format!("<a:{}:{}>", self.name, self.id)
+        } else {
+            format!("<:{}:{}>", self.name, self.id)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GifItem {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub preview_url: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct MessageEmbed {
+    pub kind: String,
+    pub title: String,
+    pub url: String,
+    pub image_url: String,
+    pub thumbnail_url: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl MessageEmbed {
+    pub fn best_image_url(&self) -> Option<&str> {
+        if !self.image_url.is_empty() {
+            Some(&self.image_url)
+        } else if !self.thumbnail_url.is_empty() {
+            Some(&self.thumbnail_url)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Guild {
     pub id: String,
     pub name: String,
     pub icon: String,
     pub channels: Vec<Channel>,
+    pub emojis: Vec<CustomEmoji>,
 }
 
 impl Guild {
@@ -187,6 +243,9 @@ pub struct Message {
     pub content: String,
     pub timestamp: String,
     pub attachments: Vec<Attachment>,
+    pub embeds: Vec<MessageEmbed>,
+    pub reply_author: Option<String>,
+    pub reply_preview: Option<String>,
 }
 
 impl Message {

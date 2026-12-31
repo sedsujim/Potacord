@@ -182,22 +182,24 @@ pub fn bgra_to_nv12_scaled(
     let (y_plane, uv_plane) = out.split_at_mut(w * h);
     let sw = src_w.max(1) as usize;
     let sh = src_h.max(1) as usize;
+    let sx_map: Vec<usize> = (0..w).map(|x| ((x * sw) / w) * 4).collect();
 
     for y in 0..h {
-        let sy = (y * sh) / h;
+        let sy_row = ((y * sh) / h) * sw * 4;
         let row = y * w;
+        let uv_row = (y / 2) * w;
+        let even_y = (y & 1) == 0;
         for x in 0..w {
-            let sx = (x * sw) / w;
-            let idx = (sy * sw + sx) * 4;
+            let idx = sy_row + sx_map[x];
             let b = src[idx] as i32;
             let g = src[idx + 1] as i32;
             let r = src[idx + 2] as i32;
             let yv = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
             y_plane[row + x] = yv.clamp(16, 235) as u8;
-            if (y & 1) == 0 && (x & 1) == 0 {
+            if even_y && (x & 1) == 0 {
                 let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
                 let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                let uv_idx = (y / 2) * w + x;
+                let uv_idx = uv_row + x;
                 uv_plane[uv_idx] = u.clamp(16, 240) as u8;
                 uv_plane[uv_idx + 1] = v.clamp(16, 240) as u8;
             }

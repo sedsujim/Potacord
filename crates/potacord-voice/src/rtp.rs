@@ -202,6 +202,49 @@ pub fn decrypt_rtp_packet(
     Ok((hdr, plain))
 }
 
+/// Decrypts an incoming Discord AEAD `_rtpsize` RTCP packet (8-byte header AAD, 4-byte LE nonce suffix).
+pub fn decrypt_rtcp_packet(
+    mode: AeadMode,
+    key: &[u8; 32],
+    pkt: &[u8],
+) -> Result<Vec<u8>, RtpError> {
+    if pkt.len() < 8 + 16 + 4 {
+        return Err(RtpError::TooShort);
+    }
+    let version = pkt[0] >> 6;
+    if version != 2 {
+        return Err(RtpError::InvalidVersion);
+    }
+    let aad = &pkt[..8];
+    let nonce_le = &pkt[pkt.len() - 4..];
+    let body = &pkt[8..pkt.len() - 4];
+
+    let plain = match mode {
+        AeadMode::Aes256GcmRtpSize => {
+            let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| RtpError::InvalidKey)?;
+            let mut n = [0u8; 12];
+            n[0..4].copy_from_slice(nonce_le);
+            cipher
+                .decrypt(AesNonce::from_slice(&n), Payload { msg: body, aad })
+                .map_err(|_| RtpError::DecryptFailed)?
+        }
+        AeadMode::XChaCha20Poly1305RtpSize => {
+            let cipher =
+                XChaCha20Poly1305::new_from_slice(key).map_err(|_| RtpError::InvalidKey)?;
+            let mut n = [0u8; 24];
+            n[0..4].copy_from_slice(nonce_le);
+            cipher
+                .decrypt(XNonce::from_slice(&n), Payload { msg: body, aad })
+                .map_err(|_| RtpError::DecryptFailed)?
+        }
+    };
+
+    let mut full = Vec::with_capacity(8 + plain.len());
+    full.extend_from_slice(aad);
+    full.extend_from_slice(&plain);
+    Ok(full)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,5 +277,19 @@ mod tests {
             .unwrap();
         let (_, dec) = decrypt_rtp_packet(AeadMode::Aes256GcmRtpSize, &key, &enc).unwrap();
         assert_eq!(dec, [0xF8, 0xFF, 0xFE]);
+    }
+
+    #[test]
+    fn decrypt_rtcp_roundtrip_both_modes() {
+        let key = [0x33u8; 32];
+        // RTCP PLI (12 bytes: 8-byte header AAD + 4-byte media_ssrc payload)
+        let rtcp = [
+            0x81, 206, 0x00, 0x02, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x22,
+        ];
+        for mode in [AeadMode::Aes256GcmRtpSize, AeadMode::XChaCha20Poly1305RtpSize] {
+            let enc = encrypt_rtp_packet(mode, &key, &rtcp[..8], &rtcp[8..], 5).unwrap();
+            let dec = decrypt_rtcp_packet(mode, &key, &enc).unwrap();
+            assert_eq!(dec, rtcp);
+        }
     }
 }
