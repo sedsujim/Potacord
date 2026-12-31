@@ -231,6 +231,7 @@ struct PotacordApp {
     // Bounded LRU texture cache (low RAM!)
     tex_cache: LruCache<String, TextureHandle>,
     tex_inflight: HashSet<String>,
+    logo_tex: Option<TextureHandle>,
 
     // Live RAM & CPU metrics
     metrics_sampler: MetricsSampler,
@@ -254,6 +255,15 @@ impl PotacordApp {
             Some((h, r)) => (Some(h), Some(r)),
             None => (None, None),
         };
+
+        let logo_tex = image::load_from_memory(include_bytes!("../../../assets/potacord_icon_64.png"))
+            .ok()
+            .map(|img| {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let ci = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba.into_raw());
+                ctx.load_texture("potacord_logo", ci, TextureOptions::LINEAR)
+            });
 
         let mut app = Self {
             rt,
@@ -339,6 +349,7 @@ impl PotacordApp {
             banner_is_error: false,
             tex_cache: LruCache::new(NonZeroUsize::new(128).unwrap()),
             tex_inflight: HashSet::new(),
+            logo_tex,
             metrics_sampler: MetricsSampler::new(),
             metrics: RuntimeMetrics::default(),
         };
@@ -1394,8 +1405,11 @@ impl eframe::App for PotacordApp {
             .frame(Frame::new().fill(pal.rail).inner_margin(Margin::symmetric(12, 6)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    if let Some(logo) = &self.logo_tex {
+                        ui.image((logo.id(), Vec2::new(26.0, 26.0)));
+                    }
                     ui.label(
-                        RichText::new("🥔 Potacord")
+                        RichText::new("Potacord")
                             .strong()
                             .size(16.0)
                             .color(pal.accent),
@@ -2673,6 +2687,24 @@ impl PotacordApp {
         .resizable(false)
         .default_width(450.0)
         .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(logo) = &self.logo_tex {
+                    ui.image((logo.id(), Vec2::new(34.0, 34.0)));
+                }
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Potacord").strong().size(15.0).color(pal.accent));
+                    ui.label(
+                        RichText::new(if es {
+                            "Discord ultraligero para PCs reales"
+                        } else {
+                            "Ultra-lightweight Discord for real PCs"
+                        })
+                        .small()
+                        .color(pal.muted),
+                    );
+                });
+            });
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.login_tab, LoginTab::QrDiscord, "QR Discord");
                 ui.selectable_value(&mut self.login_tab, LoginTab::QrWifi, "QR Wi-Fi");
@@ -2896,6 +2928,18 @@ fn init_logging() {
     }
 }
 
+fn load_window_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(include_bytes!("../../../assets/potacord_icon_64.png"))
+        .ok()?
+        .to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() -> eframe::Result<()> {
     init_logging();
 
@@ -2907,11 +2951,16 @@ fn main() -> eframe::Result<()> {
             .expect("tokio runtime"),
     );
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1280.0, 760.0])
+        .with_min_inner_size([900.0, 560.0])
+        .with_title("Potacord");
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 760.0])
-            .with_min_inner_size([900.0, 560.0])
-            .with_title("Potacord"),
+        viewport,
         ..Default::default()
     };
 

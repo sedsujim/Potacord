@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/potacord_logo.png" width="180" alt="Potacord Logo" /></p>
+
 # Potacord
 
 Ultra-lightweight native **Rust** Discord client for **Windows**, adapting the proven low-memory architecture of **PSCordia** (`pscordiad` / `PSCD00001`).

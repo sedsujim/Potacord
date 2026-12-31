@@ -123,25 +123,16 @@ mod imp {
     }
 
     unsafe fn create_potato_icon() -> Option<HICON> {
-        let w = 16i32;
-        let h = 16i32;
-        // 16x16 BGRA icon: rounded golden potato with dark outline & bright highlight
+        let icon_bytes = include_bytes!("../../../assets/potacord_icon_64.png");
+        let img = image::load_from_memory(icon_bytes).ok()?;
+        let resized = img.resize_exact(32, 32, image::imageops::FilterType::Lanczos3).to_rgba8();
+        let w = 32i32;
+        let h = 32i32;
         let mut pixels = vec![0u32; (w * h) as usize];
-        for y in 0..h {
-            for x in 0..w {
-                let dx = (x as f32 - 7.5) / 6.5;
-                let dy = (y as f32 - 7.5) / 5.5;
-                let d2 = dx * dx + dy * dy;
-                let idx = (y * w + x) as usize;
-                if d2 <= 0.78 {
-                    let hi = (dx + 0.3) * (dx + 0.3) + (dy + 0.3) * (dy + 0.3) < 0.28;
-                    pixels[idx] = if hi { 0xFF8CD2FF } else { 0xFF4BA2E8 }; // BGRA warm potato
-                } else if d2 <= 1.05 {
-                    pixels[idx] = 0xFF20486E; // dark outline
-                } else {
-                    pixels[idx] = 0x00000000;
-                }
-            }
+        for (i, px) in resized.pixels().enumerate() {
+            let [r, g, b, a] = px.0;
+            // BGRA packed as little-endian u32 -> 0xAARRGGBB
+            pixels[i] = ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
         }
         let color_bmp: HBITMAP =
             CreateBitmap(w, h, 1, 32, Some(pixels.as_ptr() as *const core::ffi::c_void));
