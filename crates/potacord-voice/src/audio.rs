@@ -1,5 +1,6 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig};
+use potacord_core::VoiceProcessingSettings;
 use rusty_opus::{Application, OpusDecoder, OpusEncoder};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -46,6 +47,139 @@ impl DcBlocker {
         self.prev_in = x;
         self.prev_out = y;
         y
+    }
+}
+
+/// Zero-allocation 2nd-order Butterworth high-pass filter (100 Hz @ 48 kHz)
+/// to strip fan hum, desk thumps, and low-frequency rumble.
+pub struct BiquadHighPass {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl BiquadHighPass {
+    pub fn new(cutoff_hz: f32, sample_rate: f32) -> Self {
+        let w0 = 2.0 * std::f32::consts::PI * (cutoff_hz / sample_rate).clamp(0.0001, 0.45);
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / std::f32::consts::SQRT_2; // Q = 0.7071 Butterworth
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 + cos_w0) * 0.5) / a0,
+            b1: (-(1.0 + cos_w0)) / a0,
+            b2: ((1.0 + cos_w0) * 0.5) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    pub fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
+/// Low-CPU adaptive noise suppressor: tracks background noise floor RMS and applies
+/// a smooth soft-knee downward expander (up to -28 dB attenuation scaled by strength).
+pub struct AdaptiveNoiseSuppressor {
+    noise_floor: f32,
+    gain_env: f32,
+}
+
+impl Default for AdaptiveNoiseSuppressor {
+    fn default() -> Self {
+        Self {
+            noise_floor: 0.004,
+            gain_env: 1.0,
+        }
+    }
+}
+
+impl AdaptiveNoiseSuppressor {
+    /// Returns the smoothed gain multiplier to apply to this 20 ms frame.
+    pub fn compute_gain(&mut self, frame_rms: f32, strength: f32) -> f32 {
+        let s = strength.clamp(0.0, 1.0);
+        if s <= 0.01 {
+            self.gain_env = 1.0;
+            return 1.0;
+        }
+        // Track ambient noise floor: drop quickly toward quiet frames, creep up slowly.
+        if frame_rms < self.noise_floor {
+            self.noise_floor = self.noise_floor * 0.72 + frame_rms * 0.28;
+        } else {
+            // Don't let loud speech pull the noise floor up rapidly.
+            let delta = (frame_rms - self.noise_floor).min(0.0015);
+            self.noise_floor += delta * 0.04;
+        }
+        self.noise_floor = self.noise_floor.clamp(0.0005, 0.06);
+
+        // Threshold sits above the tracked noise floor.
+        let thresh = (self.noise_floor * (1.8 + s * 1.4)).max(0.008);
+        let knee_high = thresh * 2.1;
+        // Max attenuation up to ~ -28 dB (0.04 linear) at strength = 1.0.
+        let min_gain = 1.0 - (s * 0.96);
+
+        let target_gain = if frame_rms >= knee_high {
+            1.0
+        } else if frame_rms <= thresh * 0.6 {
+            min_gain
+        } else {
+            let t = ((frame_rms - thresh * 0.6) / (knee_high - thresh * 0.6)).clamp(0.0, 1.0);
+            let smooth = t * t * (3.0 - 2.0 * t); // smoothstep
+            min_gain + (1.0 - min_gain) * smooth
+        };
+
+        // Fast attack (open quickly on speech), smooth release (suppress tails gently).
+        let coeff = if target_gain > self.gain_env { 0.55 } else { 0.16 };
+        self.gain_env += (target_gain - self.gain_env) * coeff;
+        self.gain_env.clamp(min_gain, 1.0)
+    }
+}
+
+/// Gentle speech auto-gain controller targeting ~0.14 RMS while speaking (0.5x..=2.8x).
+pub struct AutoGainControl {
+    gain: f32,
+}
+
+impl Default for AutoGainControl {
+    fn default() -> Self {
+        Self { gain: 1.0 }
+    }
+}
+
+impl AutoGainControl {
+    pub fn process_frame(&mut self, frame: &mut [f32], enabled: bool, frame_rms: f32) {
+        if !enabled {
+            self.gain += (1.0 - self.gain) * 0.25;
+            return;
+        }
+        let target_rms = 0.14f32;
+        if frame_rms > 0.012 {
+            let desired = (target_rms / frame_rms).clamp(0.5, 2.8);
+            // Fast drop if loud (avoid clipping), slow rise when quiet.
+            let coeff = if desired < self.gain { 0.35 } else { 0.08 };
+            self.gain += (desired - self.gain) * coeff;
+        }
+        for s in frame.iter_mut() {
+            *s = (*s * self.gain).clamp(-1.0, 1.0);
+        }
     }
 }
 
@@ -298,6 +432,7 @@ impl WasapiAudio {
         output_name: Option<&str>,
         mic_gain: Arc<Mutex<f32>>,
         vad_threshold: Arc<Mutex<f32>>,
+        voice_processing: Arc<Mutex<VoiceProcessingSettings>>,
         mic_muted: Arc<std::sync::atomic::AtomicBool>,
         tx_out: mpsc::Sender<CapturePacket>,
     ) -> Self {
@@ -311,8 +446,16 @@ impl WasapiAudio {
         }
 
         let in_dev = find_input_device(&host, input_name);
-        let in_stream =
-            in_dev.and_then(|d| open_input_stream(d, mic_gain, vad_threshold, mic_muted, tx_out));
+        let in_stream = in_dev.and_then(|d| {
+            open_input_stream(
+                d,
+                mic_gain,
+                vad_threshold,
+                voice_processing,
+                mic_muted,
+                tx_out,
+            )
+        });
         if in_stream.is_none() {
             warn!("No WASAPI input stream could be opened!");
         }
@@ -427,6 +570,7 @@ fn open_input_stream(
     dev: Device,
     mic_gain: Arc<Mutex<f32>>,
     vad_threshold: Arc<Mutex<f32>>,
+    voice_processing: Arc<Mutex<VoiceProcessingSettings>>,
     mic_muted: Arc<std::sync::atomic::AtomicBool>,
     tx_out: mpsc::Sender<CapturePacket>,
 ) -> Option<Stream> {
@@ -442,11 +586,27 @@ fn open_input_stream(
         supported.sample_format()
     );
 
-    let mut encoder = OpusEncoder::new(SAMPLE_RATE as i32, CHANNELS, Application::Voip).ok()?;
-    encoder.bitrate_bps = 64_000;
+    let init_eff = voice_processing
+        .lock()
+        .map(|p| p.effective())
+        .unwrap_or_else(|_| VoiceProcessingSettings::default().effective());
+    let mut cur_studio_mode = init_eff.studio_music_mode;
+    let mut cur_bitrate_kbps = init_eff.opus_bitrate_kbps;
+    let init_app = if cur_studio_mode {
+        Application::Audio
+    } else {
+        Application::Voip
+    };
+    let mut encoder = OpusEncoder::new(SAMPLE_RATE as i32, CHANNELS, init_app).ok()?;
+    encoder.bitrate_bps = (cur_bitrate_kbps * 1000) as i32;
+
     let mut accum: Vec<f32> = Vec::with_capacity(FRAME_SIZE * CHANNELS * 2);
     let mut dc_l = DcBlocker::default();
     let mut dc_r = DcBlocker::default();
+    let mut hp_l = BiquadHighPass::new(100.0, SAMPLE_RATE as f32);
+    let mut hp_r = BiquadHighPass::new(100.0, SAMPLE_RATE as f32);
+    let mut noise_sup = AdaptiveNoiseSuppressor::default();
+    let mut agc = AutoGainControl::default();
     let mut was_speaking = false;
     let mut hangover_frames = 0u8;
     let mut silence_frames_left = 0u8;
@@ -461,7 +621,33 @@ fn open_input_stream(
     let mut process_block = move |mono_samples: &[f32]| {
         let gain = mic_gain.lock().map(|g| *g).unwrap_or(1.0);
         let vad = vad_threshold.lock().map(|v| *v).unwrap_or(0.015);
+        let eff = voice_processing
+            .lock()
+            .map(|p| p.effective())
+            .unwrap_or_else(|_| VoiceProcessingSettings::default().effective());
         let muted = mic_muted.load(std::sync::atomic::Ordering::Relaxed);
+
+        // Live-switch Opus encoder application mode (VoIP vs Studio fullband) and bitrate.
+        if eff.studio_music_mode != cur_studio_mode {
+            let app = if eff.studio_music_mode {
+                Application::Audio
+            } else {
+                Application::Voip
+            };
+            if let Ok(mut new_enc) = OpusEncoder::new(SAMPLE_RATE as i32, CHANNELS, app) {
+                new_enc.bitrate_bps = (eff.opus_bitrate_kbps * 1000) as i32;
+                encoder = new_enc;
+                cur_studio_mode = eff.studio_music_mode;
+                cur_bitrate_kbps = eff.opus_bitrate_kbps;
+                info!(
+                    "Opus encoder switched: studio={} bitrate={}kbps",
+                    cur_studio_mode, cur_bitrate_kbps
+                );
+            }
+        } else if eff.opus_bitrate_kbps != cur_bitrate_kbps {
+            encoder.bitrate_bps = (eff.opus_bitrate_kbps * 1000) as i32;
+            cur_bitrate_kbps = eff.opus_bitrate_kbps;
+        }
 
         if in_rate == SAMPLE_RATE {
             for &raw in mono_samples {
@@ -490,7 +676,7 @@ fn open_input_stream(
         }
 
         while accum.len() >= FRAME_SIZE * CHANNELS {
-            let frame: Vec<f32> = accum.drain(..FRAME_SIZE * CHANNELS).collect();
+            let mut frame: Vec<f32> = accum.drain(..FRAME_SIZE * CHANNELS).collect();
             if muted {
                 if was_speaking {
                     was_speaking = false;
@@ -511,16 +697,45 @@ fn open_input_stream(
                 });
                 continue;
             }
+
+            // Stage 1: Optional 100 Hz Butterworth high-pass filter (fan/rumble cut).
+            if eff.high_pass_filter {
+                for pair in frame.chunks_exact_mut(2) {
+                    pair[0] = hp_l.process(pair[0]);
+                    pair[1] = hp_r.process(pair[1]);
+                }
+            }
+
+            let raw_sum_sq: f32 = frame.iter().map(|s| s * s).sum();
+            let raw_rms = (raw_sum_sq / (frame.len() as f32)).sqrt();
+
+            // Stage 2: Optional adaptive downward-expander noise suppression.
+            let ns_gain = noise_sup.compute_gain(raw_rms, eff.noise_suppression_strength);
+            if ns_gain < 0.999 {
+                for s in &mut frame {
+                    *s *= ns_gain;
+                }
+            }
+
+            // Stage 3: Optional speech Auto Gain Control (disabled in Studio mode!).
+            let post_ns_rms = raw_rms * ns_gain;
+            agc.process_frame(&mut frame, eff.auto_gain_control, post_ns_rms);
+
             let sum_sq: f32 = frame.iter().map(|s| s * s).sum();
             let rms = (sum_sq / (frame.len() as f32)).sqrt();
-            let above_vad = rms >= vad;
 
-            if above_vad {
-                hangover_frames = 12; // ~240 ms tail so words aren't clipped
-            } else if hangover_frames > 0 {
-                hangover_frames -= 1;
-            }
-            let speaking = above_vad || hangover_frames > 0;
+            let speaking = if eff.open_mic {
+                // Studio / Open-mic: transmit everything untouched so even subtle sounds come through.
+                true
+            } else {
+                let above_vad = rms >= vad;
+                if above_vad {
+                    hangover_frames = 12; // ~240 ms tail so words aren't clipped
+                } else if hangover_frames > 0 {
+                    hangover_frames -= 1;
+                }
+                above_vad || hangover_frames > 0
+            };
 
             if speaking {
                 was_speaking = true;
@@ -631,4 +846,69 @@ fn open_input_stream(
 
     let _ = stream.play();
     Some(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use potacord_core::VoiceProfile;
+
+    #[test]
+    fn high_pass_attenuates_dc_and_rumble() {
+        let mut hpf = BiquadHighPass::new(100.0, 48_000.0);
+        let mut dc_out = 0.0f32;
+        for _ in 0..4000 {
+            dc_out = hpf.process(0.5);
+        }
+        assert!(dc_out.abs() < 0.01, "expected DC stripped, got {dc_out}");
+
+        // 1 kHz voice tone passes through with near-unity amplitude.
+        let mut hpf2 = BiquadHighPass::new(100.0, 48_000.0);
+        let mut peak = 0.0f32;
+        for i in 0..2000 {
+            let x = (2.0 * std::f32::consts::PI * 1000.0 * (i as f32) / 48_000.0).sin() * 0.5;
+            let y = hpf2.process(x);
+            if i > 1000 {
+                peak = peak.max(y.abs());
+            }
+        }
+        assert!(peak > 0.45, "expected 1kHz tone preserved, got peak={peak}");
+    }
+
+    #[test]
+    fn noise_suppressor_attenuates_hum_and_passes_voice() {
+        let mut ns = AdaptiveNoiseSuppressor::default();
+        let mut quiet_gain = 1.0f32;
+        for _ in 0..30 {
+            quiet_gain = ns.compute_gain(0.005, 0.85);
+        }
+        assert!(
+            quiet_gain < 0.35,
+            "expected low-level noise heavily attenuated, got {quiet_gain}"
+        );
+        let mut voice_gain = 0.0f32;
+        for _ in 0..10 {
+            voice_gain = ns.compute_gain(0.18, 0.85);
+        }
+        assert!(
+            voice_gain > 0.90,
+            "expected loud speech passed through, got {voice_gain}"
+        );
+    }
+
+    #[test]
+    fn studio_mode_bypasses_dsp_and_enables_open_mic() {
+        let mut vp = VoiceProcessingSettings::default();
+        vp.profile = VoiceProfile::Studio;
+        let eff = vp.effective();
+        assert_eq!(eff.noise_suppression_strength, 0.0);
+        assert!(!eff.high_pass_filter);
+        assert!(!eff.auto_gain_control);
+        assert!(eff.open_mic);
+        assert!(eff.studio_music_mode);
+        assert_eq!(eff.opus_bitrate_kbps, 128);
+
+        let mut ns = AdaptiveNoiseSuppressor::default();
+        assert_eq!(ns.compute_gain(0.001, eff.noise_suppression_strength), 1.0);
+    }
 }

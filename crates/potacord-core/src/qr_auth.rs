@@ -129,10 +129,16 @@ async fn run_discord_qr_auth(
                     }
                 }
                 incoming = stream.next() => {
-                    let Some(frame) = incoming else { break; };
+                    let Some(frame) = incoming else {
+                        warn!("Discord QR WS stream ended unexpectedly");
+                        break;
+                    };
                     let text = match frame {
                         Ok(WsMsg::Text(t)) => t.to_string(),
-                        Ok(WsMsg::Close(_)) => break,
+                        Ok(WsMsg::Close(cf)) => {
+                            warn!("Discord QR WS closed by server: {cf:?}");
+                            break;
+                        }
                         Err(e) => return Err(format!("QR WS error: {e}")),
                         _ => continue,
                     };
@@ -141,6 +147,7 @@ async fn run_discord_qr_auth(
                     match op {
                         "hello" => {
                             let iv = v.get("heartbeat_interval").and_then(Value::as_u64).unwrap_or(41250);
+                            info!("Discord QR WS hello (hb={iv}ms), sending init");
                             hb = tokio::time::interval(Duration::from_millis(iv));
                             hb.reset();
                             hb_ready = true;
@@ -160,7 +167,8 @@ async fn run_discord_qr_auth(
                             let plain = rsa.decrypt_oaep_sha256(&enc_bytes)?;
                             let digest = cng_sha256(&plain)?;
                             let proof = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
-                            let msg = json!({ "op": "nonce_proof", "nonce": proof });
+                            info!("Discord QR nonce_proof solved, sending proof");
+                            let msg = json!({ "op": "nonce_proof", "proof": proof });
                             sink.send(WsMsg::Text(msg.to_string().into()))
                                 .await
                                 .map_err(|e| format!("nonce_proof send failed: {e}"))?;
@@ -170,7 +178,7 @@ async fn run_discord_qr_auth(
                             if !fp.is_empty() {
                                 let url = format!("https://discord.com/ra/{fp}");
                                 let (size, modules) = generate_qr_matrix(&url)?;
-                                info!("Discord QR Remote Auth ready");
+                                info!("Discord QR Remote Auth ready (size={size})");
                                 let _ = event_tx.send(QrAuthEvent::QrReady {
                                     url,
                                     size,
@@ -180,6 +188,7 @@ async fn run_discord_qr_auth(
                             }
                         }
                         "pending_ticket" => {
+                            info!("Discord QR scanned by mobile app (pending_ticket)");
                             let enc_user = v.get("encrypted_user_payload").and_then(Value::as_str).unwrap_or("");
                             let mut username = "Discord User".to_string();
                             if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(enc_user) {

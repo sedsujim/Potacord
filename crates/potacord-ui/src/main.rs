@@ -15,7 +15,7 @@ use potacord_core::{
     AppConfig, Channel, ChannelKind, ConnectionStatus, CustomEmoji, DirectLoginResult, DiscordRest,
     GatewayCommand, GatewayEvent, GatewayHandle, GifItem, GoLivePreset, Guild, Language,
     LiveStreamInfo, Message, MetricsSampler, QrAuthEvent, QrAuthHandle, RuntimeMetrics, UiTheme,
-    UserSelf, VoicePeer, VoiceStatus, spawn_discord_qr_auth, spawn_wifi_qr_auth,
+    UserSelf, VoicePeer, VoiceProfile, VoiceStatus, spawn_discord_qr_auth, spawn_wifi_qr_auth,
 };
 use potacord_video::{
     EncoderBackend, StreamConnectParams, StreamEvent, StreamHandle, spawn_stream_engine,
@@ -745,6 +745,7 @@ impl PotacordApp {
             output_device: self.cfg.output_device.clone(),
             mic_gain: self.cfg.mic_gain,
             vad_threshold: self.cfg.vad_threshold,
+            voice_processing: self.cfg.voice_processing.clone(),
             start_muted: self.mic_muted,
         };
         let _guard = self.rt.enter();
@@ -1390,6 +1391,8 @@ impl eframe::App for PotacordApp {
 
         if self.watching_stream {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        } else if self.show_login_modal {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
         } else if self.voice_status == VoiceStatus::Connected || dirty {
             ctx.request_repaint_after(std::time::Duration::from_millis(180));
         } else {
@@ -2105,6 +2108,26 @@ impl PotacordApp {
             if !self.stream_status_text.is_empty() {
                 pill(ui, &self.stream_status_text, pal.accent, pal.accent_soft);
             }
+            ui.separator();
+            let mut mode_changed = false;
+            for prof in VoiceProfile::ALL {
+                if ui
+                    .selectable_value(
+                        &mut self.cfg.voice_processing.profile,
+                        prof,
+                        prof.short_label(es),
+                    )
+                    .clicked()
+                {
+                    mode_changed = true;
+                }
+            }
+            if mode_changed {
+                if let Some(v) = &self.voice {
+                    v.try_send(VoiceCommand::SetProcessing(self.cfg.voice_processing.clone()));
+                }
+                let _ = self.cfg.save();
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(if es { "Ir al Chat" } else { "Back to Chat" }).clicked() {
                     self.voice_stage_open = false;
@@ -2631,6 +2654,112 @@ impl PotacordApp {
             {
                 if let Some(v) = &self.voice {
                     v.try_send(VoiceCommand::SetVadThreshold(self.cfg.vad_threshold));
+                }
+            }
+            ui.add_space(4.0);
+            let mut vp_changed = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if es { "Modo de Voz:" } else { "Voice Mode:" });
+                for prof in VoiceProfile::ALL {
+                    if ui
+                        .selectable_value(
+                            &mut self.cfg.voice_processing.profile,
+                            prof,
+                            prof.label(es),
+                        )
+                        .clicked()
+                    {
+                        vp_changed = true;
+                    }
+                }
+            });
+            let mode_desc = match self.cfg.voice_processing.profile {
+                VoiceProfile::NoiseSuppression => if es {
+                    "Quita ventiladores, golpes y ruido de fondo (64 kbps VoIP + AGC + 100 Hz HPF)."
+                } else {
+                    "Strips fan hum, bumps & background noise (64 kbps VoIP + AGC + 100 Hz HPF)."
+                },
+                VoiceProfile::Studio => if es {
+                    "Audio puro sin filtros ni puerta VAD: se escucha hasta la Coca-Cola (128 kbps Fullband)."
+                } else {
+                    "Raw unfiltered audio, no VAD gate: captures every tiny sound (128 kbps Fullband)."
+                },
+                VoiceProfile::Custom => if es {
+                    "Ajusta cada filtro de voz a tu gusto (se aplica en vivo durante la llamada)."
+                } else {
+                    "Tune every voice filter manually (applies live mid-call)."
+                },
+            };
+            ui.label(RichText::new(mode_desc).small().color(pal.muted));
+            if self.cfg.voice_processing.profile == VoiceProfile::Custom {
+                Frame::new()
+                    .fill(pal.card)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        let vp = &mut self.cfg.voice_processing;
+                        vp_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut vp.noise_suppression_strength, 0.0..=1.0)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                    .text(if es {
+                                        "Supresión de ruido"
+                                    } else {
+                                        "Noise Suppression"
+                                    }),
+                            )
+                            .changed();
+                        vp_changed |= ui
+                            .checkbox(
+                                &mut vp.high_pass_filter,
+                                if es {
+                                    "Filtro pasa-altos 100 Hz (quita ventiladores/zumbido)"
+                                } else {
+                                    "100 Hz high-pass filter (fan/rumble cut)"
+                                },
+                            )
+                            .changed();
+                        vp_changed |= ui
+                            .checkbox(
+                                &mut vp.auto_gain_control,
+                                if es {
+                                    "Control automático de ganancia (AGC)"
+                                } else {
+                                    "Auto Gain Control (AGC)"
+                                },
+                            )
+                            .changed();
+                        vp_changed |= ui
+                            .checkbox(
+                                &mut vp.open_mic,
+                                if es {
+                                    "Micrófono abierto (sin puerta VAD)"
+                                } else {
+                                    "Open mic (bypass VAD gate)"
+                                },
+                            )
+                            .changed();
+                        vp_changed |= ui
+                            .checkbox(
+                                &mut vp.studio_music_mode,
+                                if es {
+                                    "Modo Opus Estudio/Música (fullband)"
+                                } else {
+                                    "Opus Studio/Music mode (fullband)"
+                                },
+                            )
+                            .changed();
+                        vp_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut vp.opus_bitrate_kbps, 24..=128)
+                                    .text("Bitrate Opus (kbps)"),
+                            )
+                            .changed();
+                    });
+            }
+            if vp_changed {
+                if let Some(v) = &self.voice {
+                    v.try_send(VoiceCommand::SetProcessing(self.cfg.voice_processing.clone()));
                 }
             }
             ui.separator();

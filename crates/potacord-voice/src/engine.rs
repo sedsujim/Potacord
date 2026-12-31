@@ -2,7 +2,7 @@ use crate::audio::{CapturePacket, FRAME_SIZE, OPUS_SILENCE, WasapiAudio};
 use crate::dave::DaveController;
 use crate::rtp::{AeadMode, build_rtp_header, decrypt_rtp_packet, encrypt_rtp_packet};
 use futures_util::{SinkExt, StreamExt};
-use potacord_core::VoiceStatus;
+use potacord_core::{VoiceProcessingSettings, VoiceStatus};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -26,6 +26,7 @@ pub struct VoiceConnectParams {
     pub output_device: Option<String>,
     pub mic_gain: f32,
     pub vad_threshold: f32,
+    pub voice_processing: VoiceProcessingSettings,
     pub start_muted: bool,
 }
 
@@ -35,6 +36,7 @@ pub enum VoiceCommand {
     SetDeafen(bool),
     SetMicGain(f32),
     SetVadThreshold(f32),
+    SetProcessing(VoiceProcessingSettings),
     SetPeerVolume {
         user_id: String,
         volume: f32,
@@ -167,6 +169,7 @@ async fn run_voice_session(
 
     let mic_gain = Arc::new(Mutex::new(params.mic_gain));
     let vad_threshold = Arc::new(Mutex::new(params.vad_threshold));
+    let voice_processing = Arc::new(Mutex::new(params.voice_processing.clone()));
     let mic_muted = Arc::new(AtomicBool::new(params.start_muted));
     let (cap_tx, mut cap_rx) = mpsc::channel::<CapturePacket>(24);
 
@@ -177,6 +180,7 @@ async fn run_voice_session(
     let out_dev_opt = params.output_device.clone();
     let gain_clone = Arc::clone(&mic_gain);
     let vad_clone = Arc::clone(&vad_threshold);
+    let vp_clone = Arc::clone(&voice_processing);
     let mute_clone = Arc::clone(&mic_muted);
     std::thread::Builder::new()
         .name("potacord-wasapi".to_string())
@@ -186,6 +190,7 @@ async fn run_voice_session(
                 out_dev_opt.as_deref(),
                 gain_clone,
                 vad_clone,
+                vp_clone,
                 mute_clone,
                 cap_tx,
             );
@@ -244,6 +249,9 @@ async fn run_voice_session(
                     }
                     Some(VoiceCommand::SetVadThreshold(th)) => {
                         if let Ok(mut v) = vad_threshold.lock() { *v = th.clamp(0.002, 0.25); }
+                    }
+                    Some(VoiceCommand::SetProcessing(vp)) => {
+                        if let Ok(mut v) = voice_processing.lock() { *v = vp; }
                     }
                     Some(VoiceCommand::SetPeerVolume { user_id, volume, muted }) => {
                         peer_prefs.insert(user_id.clone(), (volume, muted));

@@ -85,6 +85,113 @@ impl GoLivePreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceProfile {
+    NoiseSuppression,
+    Studio,
+    Custom,
+}
+
+impl Default for VoiceProfile {
+    fn default() -> Self {
+        Self::NoiseSuppression
+    }
+}
+
+impl VoiceProfile {
+    pub const ALL: [VoiceProfile; 3] = [Self::NoiseSuppression, Self::Studio, Self::Custom];
+
+    pub fn label(self, es: bool) -> &'static str {
+        match (self, es) {
+            (Self::NoiseSuppression, true) => "Supresión de ruido",
+            (Self::NoiseSuppression, false) => "Noise Suppression",
+            (Self::Studio, true) => "Estudio",
+            (Self::Studio, false) => "Studio",
+            (Self::Custom, true) => "Personalizado",
+            (Self::Custom, false) => "Custom",
+        }
+    }
+
+    pub fn short_label(self, es: bool) -> &'static str {
+        match (self, es) {
+            (Self::NoiseSuppression, true) => "Supresión",
+            (Self::NoiseSuppression, false) => "NS",
+            (Self::Studio, true) => "Estudio",
+            (Self::Studio, false) => "Studio",
+            (Self::Custom, true) => "Custom",
+            (Self::Custom, false) => "Custom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EffectiveVoiceDsp {
+    pub noise_suppression_strength: f32,
+    pub high_pass_filter: bool,
+    pub auto_gain_control: bool,
+    pub open_mic: bool,
+    pub opus_bitrate_kbps: u32,
+    pub studio_music_mode: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceProcessingSettings {
+    pub profile: VoiceProfile,
+    pub noise_suppression_strength: f32,
+    pub high_pass_filter: bool,
+    pub auto_gain_control: bool,
+    pub open_mic: bool,
+    pub opus_bitrate_kbps: u32,
+    pub studio_music_mode: bool,
+}
+
+impl Default for VoiceProcessingSettings {
+    fn default() -> Self {
+        Self {
+            profile: VoiceProfile::NoiseSuppression,
+            noise_suppression_strength: 0.75,
+            high_pass_filter: true,
+            auto_gain_control: true,
+            open_mic: false,
+            opus_bitrate_kbps: 64,
+            studio_music_mode: false,
+        }
+    }
+}
+
+impl VoiceProcessingSettings {
+    pub fn effective(&self) -> EffectiveVoiceDsp {
+        match self.profile {
+            VoiceProfile::NoiseSuppression => EffectiveVoiceDsp {
+                noise_suppression_strength: 0.80,
+                high_pass_filter: true,
+                auto_gain_control: true,
+                open_mic: false,
+                opus_bitrate_kbps: 64,
+                studio_music_mode: false,
+            },
+            VoiceProfile::Studio => EffectiveVoiceDsp {
+                noise_suppression_strength: 0.0,
+                high_pass_filter: false,
+                auto_gain_control: false,
+                open_mic: true,
+                opus_bitrate_kbps: 128,
+                studio_music_mode: true,
+            },
+            VoiceProfile::Custom => EffectiveVoiceDsp {
+                noise_suppression_strength: self.noise_suppression_strength.clamp(0.0, 1.0),
+                high_pass_filter: self.high_pass_filter,
+                auto_gain_control: self.auto_gain_control,
+                open_mic: self.open_mic,
+                opus_bitrate_kbps: self.opus_bitrate_kbps.clamp(24, 128),
+                studio_music_mode: self.studio_music_mode,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -95,6 +202,7 @@ pub struct AppConfig {
     pub output_device: Option<String>,
     pub mic_gain: f32,
     pub vad_threshold: f32,
+    pub voice_processing: VoiceProcessingSettings,
     pub start_muted: bool,
     pub go_live_preset: GoLivePreset,
     pub go_live_bitrate_kbps: u32,
@@ -112,6 +220,7 @@ impl Default for AppConfig {
             output_device: None,
             mic_gain: 1.0,
             vad_threshold: 0.018,
+            voice_processing: VoiceProcessingSettings::default(),
             start_muted: false,
             go_live_preset: GoLivePreset::P720Fps60,
             go_live_bitrate_kbps: 4500,

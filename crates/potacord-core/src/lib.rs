@@ -5,7 +5,10 @@ pub mod models;
 pub mod qr_auth;
 pub mod rest;
 
-pub use config::{AppConfig, GoLivePreset, Language, UiTheme};
+pub use config::{
+    AppConfig, EffectiveVoiceDsp, GoLivePreset, Language, UiTheme, VoiceProcessingSettings,
+    VoiceProfile,
+};
 pub use gateway::{GatewayCommand, GatewayEvent, GatewayHandle};
 pub use metrics::MetricsSampler;
 pub use models::*;
